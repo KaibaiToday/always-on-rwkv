@@ -196,8 +196,13 @@ def test_clamp_triton_autotuner_configs_for_t4() -> None:
         def __init__(self) -> None:
             self.configs = [_TritonCfg(3, 64), _TritonCfg(4, 128), _TritonCfg(1, 32)]
 
+    class _HeuristicsWrapper:
+        def __init__(self, fn: Any) -> None:
+            self.fn = fn
+
     tuner = _Autotuner()
-    patched = clamp_triton_autotuner_configs(tuner, max_stages=1, max_bk=32)
-    assert patched == 2
+    wrapped = _HeuristicsWrapper(tuner)
+    patched = clamp_triton_autotuner_configs(wrapped, max_stages=1, max_block=32)
+    assert patched == 3
     assert all(c.num_stages <= 1 for c in tuner.configs)
-    assert all(c.kwargs["BK"] <= 32 for c in tuner.configs)
+    assert all(c.kwargs["BK"] <= 32 and c.kwargs["BT"] <= 32 for c in tuner.configs)
