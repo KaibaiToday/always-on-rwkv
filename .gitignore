@@ -25,7 +25,8 @@ assets/www/
 assets/temp/
 assets/certs/
 assets/icon/
-assets/tokenizer/
+assets/tokenizer/*
+!assets/tokenizer/rwkv_vocab_v20230424.json
 hf_cache/
 
 # Logs, runtime state, and temporary files
