@@ -28,5 +28,13 @@
 .ai00-venv\Scripts\python.exe -m always_on.cli chat --config configs/local_dev.yaml --backend mock --inputs "在吗" "/status" "/memo" "/quit"
 
 # 4. 本地校验云端 A100 训练包（无需 GPU/torch）
-.ai00-venv\Scripts\python.exe scripts/cloud_sft_lora.py --stage S1 --dry-run
+.ai00-venv\Scripts\python.exe -m scripts.cloud_sft_lora --stage S1 --dry-run
+
+# 5. 运行本机 CPU/内存基线剖析
+.ai00-venv\Scripts\python.exe -m scripts.profile_local_runtime --episodes 1000 --queries 50 --steps 5000
 ```
+
+## 本机实测基线（Windows 12C / 15.9GB RAM）
+* `RwkvWorldTokenizer`（65k）：加载 `590.5 ms`，吞吐 `539,609.4 tok/s`
+* `RecallEngine`（1,000 条 BM25）：`76.023 ms/query`
+* `Executive`（5,000 步）：`4,883.7 steps/s`，`tracemalloc` 峰值 `38.43 MB`
