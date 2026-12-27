@@ -16,7 +16,7 @@
 - [x] `runtime/parser.py`：流式容错 Parser（`OUTSIDE / THINK / TOOL / MEMO`）
 - [x] `runtime/bus.py` & `perception/`：优先级队列、去抖合并、EnvAggregator
 - [x] `expression/outbox.py`：限流、相似度去重、800 字截断、幂等键、审计日志
-- [ ] `immunity/monitor.py` & `ladder.py`：`rep4` / `novelty` / `think_leak` / `surprise_z` 与 L0–L4 阶梯
+- [x] `immunity/monitor.py` & `ladder.py`：`rep4` / `novelty` / `think_leak` / `surprise_z` 与 L0–L4 阶梯
 - [ ] `runtime/executive.py`：主循环 + token 边界抢占打断 + `MockWorker` 端到端测试
 
 ## Phase 2：记忆层 L1/L2 与仿真/评测框架（本地，零 GPU）
