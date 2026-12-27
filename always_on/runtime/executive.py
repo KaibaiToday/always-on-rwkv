@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from datetime import datetime, timezone
 import json
 from pathlib import Path
@@ -104,6 +105,7 @@ class Executive:
         self._tool_event_seq: int = 0
         self._token_log: list[list[int]] = []
         self._recent_obs_texts: list[str] = []
+        self._obs_history: deque[tuple[float, Any, bool]] = deque(maxlen=128)
         self.recall_queries: list[str] = []
         self.recall_hits: list[int] = []
 
@@ -208,6 +210,7 @@ class Executive:
 
         # Render and inject the observation itself
         if isinstance(obs.event, InputEvent):
+            self._obs_history.append((now, obs.event, obs.needs_recall))
             seg = self.assembler.render_input(obs.event)
             nll = self._prefill_segment(seg.token_ids, content_span=seg.content_span)
             self.env_agg.on_external_input(now)
@@ -238,6 +241,7 @@ class Executive:
                     )
 
         elif isinstance(obs.event, ToolResultEvent):
+            self._obs_history.append((now, obs.event, False))
             seg = self.assembler.render_tool_result(obs.event)
             self._prefill_segment(seg.token_ids)
             self.injected_obs_count += 1
@@ -254,9 +258,28 @@ class Executive:
         if res.action == "inject_env_note" and res.env_note:
             self._inject_env(now, note=res.env_note)
         elif res.action == "rollback_snapshot" and res.rollback_snapshot is not None:
-            self.state = replay_from_log(self.worker, [], base_snapshot=res.rollback_snapshot)
+            snap = res.rollback_snapshot
+            self.state = replay_from_log(self.worker, [], base_snapshot=snap)
             self.parser.reset_segment()
             self.monitor.clear_after_reset()
+            # Replay external observations that arrived after the snapshot (§9.3 & §7.3)
+            for ts, ev, needs_rec in list(self._obs_history):
+                if ts <= snap.wall_clock:
+                    continue
+                if isinstance(ev, InputEvent):
+                    if needs_rec and self.recall_engine is not None:
+                        hits = self.recall_engine.retrieve(ev.text, now=now)
+                        self.recall_hits.append(len(hits))
+                        self.monitor.observe_recall(len(hits) > 0)
+                        if hits:
+                            r_seg = self.assembler.render_recall(query=ev.text, items=hits)
+                            if r_seg is not None:
+                                self._prefill_segment(r_seg.token_ids)
+                    seg = self.assembler.render_input(ev)
+                    self._prefill_segment(seg.token_ids, content_span=seg.content_span)
+                elif isinstance(ev, ToolResultEvent):
+                    seg = self.assembler.render_tool_result(ev)
+                    self._prefill_segment(seg.token_ids)
             self._prefill_segment(self.assembler.open_think().token_ids)
             self.parser.on_orchestrator_open_think()
         elif res.action in ("soft_reset", "hard_restart"):
