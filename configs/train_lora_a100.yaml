@@ -1,0 +1,42 @@
+# Cloud A100 40GB S1-S4 Training Config (ARCHITECTURE.md §10.3 & §11.3)
+model:
+  base_id: RWKV/RWKV7-G1-1.5B
+  dtype: bf16
+  state_dtype: fp32
+
+lora:
+  enabled: true
+  r: 32
+  alpha: 64
+  dropout: 0.05
+  target_modules: ["receptance", "key", "value", "output"]
+
+training:
+  packing: bfd
+  wrapped_packing: false       # Must remain false to preserve recurrent state boundaries
+  assistant_only_loss: true
+  gradient_checkpointing: true
+  learning_rate: 1.0e-4
+  warmup_ratio: 0.03
+  lr_scheduler: cosine
+  save_steps: 200
+  resume_from_checkpoint: auto
+
+curriculum:
+  S1:
+    max_length: 4096
+    tasks: ["T1"]
+    epochs: 2
+  S2:
+    max_length: 8192
+    tasks: ["T2", "T3", "T5"]
+    epochs: 2
+  S3:
+    max_length: 16384
+    tasks: ["T1", "T2", "T3", "T4", "T5"]
+    epochs: 1
+  S4:
+    algorithm: grpo
+    max_length: 16384
+    kl_coef: 0.02
+    rollout_batch: 32
