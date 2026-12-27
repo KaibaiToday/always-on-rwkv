@@ -31,6 +31,7 @@ class LoRASFTConfig:
     max_length: int
     batch_size: int
     grad_accum_steps: int
+    gradient_checkpointing: bool = True
 
 
 class SFTTrainBackend(Protocol):
@@ -77,6 +78,7 @@ def parse_lora_sft_config(
         max_length=int(s_cfg["max_length"]),
         batch_size=batch_size,
         grad_accum_steps=grad_accum_steps,
+        gradient_checkpointing=bool(t_cfg.get("gradient_checkpointing", True)),
     )
 
 
@@ -169,6 +171,12 @@ class _TorchPeftSFTBackend:
             torch_dtype=dtype,
             trust_remote_code=True,
         )
+        if sft_cfg.gradient_checkpointing:
+            if hasattr(base_model, "gradient_checkpointing_enable"):
+                base_model.gradient_checkpointing_enable()
+            if hasattr(base_model, "enable_input_require_grads"):
+                base_model.enable_input_require_grads()
+
         if resume_checkpoint:
             self._model = PeftModel.from_pretrained(base_model, resume_checkpoint, is_trainable=True)
         else:
@@ -178,6 +186,12 @@ class _TorchPeftSFTBackend:
         self._model.to(device)
         self._model.train()
         self._device = device
+        self._dtype = dtype
+        self._use_fp16_scaler = device == "cuda" and sft_cfg.dtype == "fp16"
+        if hasattr(torch, "amp") and hasattr(torch.amp, "GradScaler"):
+            self._scaler = torch.amp.GradScaler("cuda", enabled=self._use_fp16_scaler)
+        else:
+            self._scaler = torch.cuda.amp.GradScaler(enabled=self._use_fp16_scaler)
         self._optimizer = torch.optim.AdamW(self._model.parameters(), lr=sft_cfg.learning_rate)
         self._accum_counter = 0
 
@@ -191,14 +205,21 @@ class _TorchPeftSFTBackend:
         loss_mask = (labels != -100).to(dtype=torch.long)
         attention_mask = torch.tensor(batch.attention_mask, dtype=torch.long, device=self._device)
 
-        outputs = self._model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False)
-        loss = masked_causal_ce_torch(outputs.logits, input_ids, loss_mask, torch)
+        if self._device == "cuda":
+            with torch.amp.autocast(device_type="cuda", dtype=self._dtype):
+                outputs = self._model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False)
+                loss = masked_causal_ce_torch(outputs.logits, input_ids, loss_mask, torch)
+        else:
+            outputs = self._model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False)
+            loss = masked_causal_ce_torch(outputs.logits, input_ids, loss_mask, torch)
+
         scaled_loss = loss / float(self._cfg.grad_accum_steps)
-        scaled_loss.backward()
+        self._scaler.scale(scaled_loss).backward()
         self._accum_counter += 1
 
         if self._accum_counter % self._cfg.grad_accum_steps == 0:
-            self._optimizer.step()
+            self._scaler.step(self._optimizer)
+            self._scaler.update()
             self._optimizer.zero_grad(set_to_none=True)
 
         return float(loss.detach().cpu().item())

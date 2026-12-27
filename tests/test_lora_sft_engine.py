@@ -109,3 +109,13 @@ def test_run_lora_sft_training_with_backend_and_resume(tmp_path: Path) -> None:
     )
     assert res2["resumed_from"] is not None
     assert "checkpoint-" in str(res2["resumed_from"])
+
+
+def test_parse_t4_fp16_config() -> None:
+    cfg = load_train_config(ROOT / "configs" / "train_lora_t4.yaml")
+    s1 = parse_lora_sft_config(cfg, "S1", batch_size=1, grad_accum_steps=4)
+    assert s1.dtype == "fp16"
+    assert s1.lora_r == 16
+    assert s1.lora_alpha == 32
+    assert s1.gradient_checkpointing is True
+    assert s1.max_length == 2048
