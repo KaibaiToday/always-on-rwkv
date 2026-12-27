@@ -12,6 +12,7 @@ from always_on.train.grpo_raft_engine import parse_grpo_raft_config
 from always_on.train.lora_sft import (
     apply_fla_low_smem_mode,
     build_peft_lora_kwargs,
+    clamp_triton_autotuner_configs,
     compute_masked_causal_ce,
     cosine_warmup_lr,
     parse_lora_sft_config,
@@ -183,3 +184,20 @@ def test_t4_low_smem_switches_fla_layers_to_fused_recurrent() -> None:
     switched = apply_fla_low_smem_mode(m)
     assert switched == 2
     assert m.config.mode == "fused_recurrent"
+
+
+def test_clamp_triton_autotuner_configs_for_t4() -> None:
+    class _TritonCfg:
+        def __init__(self, num_stages: int, bk: int) -> None:
+            self.num_stages = num_stages
+            self.kwargs = {"BT": 64, "BK": bk}
+
+    class _Autotuner:
+        def __init__(self) -> None:
+            self.configs = [_TritonCfg(3, 64), _TritonCfg(4, 128), _TritonCfg(1, 32)]
+
+    tuner = _Autotuner()
+    patched = clamp_triton_autotuner_configs(tuner, max_stages=1, max_bk=32)
+    assert patched == 2
+    assert all(c.num_stages <= 1 for c in tuner.configs)
+    assert all(c.kwargs["BK"] <= 32 for c in tuner.configs)

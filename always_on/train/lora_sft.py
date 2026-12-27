@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+import importlib
 import json
 import math
 from pathlib import Path
@@ -176,6 +177,55 @@ def apply_fla_low_smem_mode(model: Any) -> int:
     return switched
 
 
+def clamp_triton_autotuner_configs(
+    autotuner: Any,
+    *,
+    max_stages: int = 1,
+    max_bk: int = 32,
+) -> int:
+    """Clamp Triton Autotuner configs (`num_stages`, `BK`) so kernels fit in 64KB shared memory."""
+    configs = getattr(autotuner, "configs", None)
+    if not isinstance(configs, list) or not configs:
+        return 0
+    patched = 0
+    for cfg in configs:
+        changed = False
+        if hasattr(cfg, "num_stages") and int(cfg.num_stages) > max_stages:
+            cfg.num_stages = max_stages
+            changed = True
+        kwargs = getattr(cfg, "kwargs", None)
+        if isinstance(kwargs, dict) and "BK" in kwargs and int(kwargs["BK"]) > max_bk:
+            kwargs["BK"] = max_bk
+            changed = True
+        if changed:
+            patched += 1
+    return patched
+
+
+def patch_fla_triton_configs_for_low_smem() -> int:
+    """Patch FLA DPLR Triton autotuners (`num_stages=1`, `BK<=32`) for Turing/T4 64KB smem."""
+    submodules = (
+        "fla.ops.generalized_delta_rule.dplr.chunk_A_bwd",
+        "fla.ops.generalized_delta_rule.dplr.chunk_h_bwd",
+        "fla.ops.generalized_delta_rule.dplr.chunk_o_bwd",
+        "fla.ops.generalized_delta_rule.dplr.chunk_A_fwd",
+        "fla.ops.generalized_delta_rule.dplr.chunk_h_fwd",
+        "fla.ops.generalized_delta_rule.dplr.chunk_o_fwd",
+        "fla.ops.generalized_delta_rule.dplr.chunk",
+    )
+    total_patched = 0
+    for mod_name in submodules:
+        try:
+            mod = importlib.import_module(mod_name)
+        except ImportError:
+            continue
+        for obj in vars(mod).values():
+            if hasattr(obj, "configs") and isinstance(getattr(obj, "configs", None), list):
+                if clamp_triton_autotuner_configs(obj, max_stages=1, max_bk=32) > 0:
+                    total_patched += 1
+    return total_patched
+
+
 def cosine_warmup_lr(
     step: int,
     total_steps: int,
@@ -266,9 +316,11 @@ class _TorchPeftSFTBackend:
             )
             if should_use_fused_recurrent(compute_capability_major=major, shared_mem_bytes=smem):
                 switched = apply_fla_low_smem_mode(base_model)
+                patched_kernels = patch_fla_triton_configs_for_low_smem()
                 print(
                     f"[lora_sft] Low shared-memory GPU (SM {major}, smem={smem}B): "
-                    f"switched {switched} RWKV7 layers to fused_recurrent"
+                    f"switched {switched} RWKV7 layers to fused_recurrent, "
+                    f"patched {patched_kernels} Triton autotuners"
                 )
 
         if sft_cfg.gradient_checkpointing:
