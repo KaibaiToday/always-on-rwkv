@@ -31,6 +31,8 @@ DEFAULT_VOCAB = ROOT / "assets" / "tokenizer" / "rwkv_vocab_v20230424.json"
 
 def _get_rss_mb() -> float | None:
     try:
+        import ctypes.wintypes
+
         class PROCESS_MEMORY_COUNTERS(ctypes.Structure):
             _fields_ = [
                 ("cb", ctypes.c_ulong),
@@ -45,12 +47,20 @@ def _get_rss_mb() -> float | None:
                 ("PeakPagefileUsage", ctypes.c_size_t),
             ]
 
+        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        psapi = ctypes.windll.psapi  # type: ignore[attr-defined]
+        kernel32.GetCurrentProcess.restype = ctypes.wintypes.HANDLE
+        psapi.GetProcessMemoryInfo.argtypes = [
+            ctypes.wintypes.HANDLE,
+            ctypes.POINTER(PROCESS_MEMORY_COUNTERS),
+            ctypes.wintypes.DWORD,
+        ]
+        psapi.GetProcessMemoryInfo.restype = ctypes.wintypes.BOOL
+
         counters = PROCESS_MEMORY_COUNTERS()
         counters.cb = ctypes.sizeof(counters)
-        handle = ctypes.windll.kernel32.GetCurrentProcess()  # type: ignore[attr-defined]
-        ok = ctypes.windll.psapi.GetProcessMemoryInfo(  # type: ignore[attr-defined]
-            handle, ctypes.byref(counters), counters.cb
-        )
+        handle = kernel32.GetCurrentProcess()
+        ok = psapi.GetProcessMemoryInfo(handle, ctypes.byref(counters), counters.cb)
         if ok:
             return round(counters.WorkingSetSize / (1024 * 1024), 2)
     except Exception:
