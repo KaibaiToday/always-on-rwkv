@@ -149,6 +149,33 @@ def resolve_lora_target_modules(
     return list(configured)
 
 
+def should_use_fused_recurrent(
+    *,
+    compute_capability_major: int | None,
+    shared_mem_bytes: int | None,
+) -> bool:
+    """Return True for Turing/older GPUs (< SM80 or < 96KB smem) where FLA chunk_dplr backward OOMs."""
+    if compute_capability_major is not None and compute_capability_major < 8:
+        return True
+    if shared_mem_bytes is not None and shared_mem_bytes < 98304:
+        return True
+    return False
+
+
+def apply_fla_low_smem_mode(model: Any) -> int:
+    """Switch FLA RWKV7 modules from `chunk` to `fused_recurrent` to fit within 64KB shared memory."""
+    cfg = getattr(model, "config", None)
+    if cfg is not None and getattr(cfg, "mode", None) == "chunk":
+        cfg.mode = "fused_recurrent"
+
+    switched = 0
+    for mod in model.modules():
+        if getattr(mod, "mode", None) == "chunk":
+            mod.mode = "fused_recurrent"
+            switched += 1
+    return switched
+
+
 def cosine_warmup_lr(
     step: int,
     total_steps: int,
@@ -231,6 +258,19 @@ class _TorchPeftSFTBackend:
             torch_dtype=dtype,
             trust_remote_code=True,
         )
+        if device == "cuda":
+            props = torch.cuda.get_device_properties(0)
+            major = getattr(props, "major", None)
+            smem = getattr(props, "shared_memory_per_block_optin", None) or getattr(
+                props, "shared_memory_per_block", None
+            )
+            if should_use_fused_recurrent(compute_capability_major=major, shared_mem_bytes=smem):
+                switched = apply_fla_low_smem_mode(base_model)
+                print(
+                    f"[lora_sft] Low shared-memory GPU (SM {major}, smem={smem}B): "
+                    f"switched {switched} RWKV7 layers to fused_recurrent"
+                )
+
         if sft_cfg.gradient_checkpointing:
             if hasattr(base_model, "gradient_checkpointing_enable"):
                 base_model.gradient_checkpointing_enable()

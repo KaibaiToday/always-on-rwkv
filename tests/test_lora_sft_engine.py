@@ -10,6 +10,7 @@ from typing import Any
 from always_on.train.cloud_runner import load_train_config
 from always_on.train.grpo_raft_engine import parse_grpo_raft_config
 from always_on.train.lora_sft import (
+    apply_fla_low_smem_mode,
     build_peft_lora_kwargs,
     compute_masked_causal_ce,
     cosine_warmup_lr,
@@ -17,6 +18,7 @@ from always_on.train.lora_sft import (
     resolve_lora_target_modules,
     run_lora_sft_training,
     select_gpu_profile,
+    should_use_fused_recurrent,
 )
 from always_on.train.sft_trainer import SFTBatch
 
@@ -158,3 +160,26 @@ def test_resolve_lora_target_modules_fla_and_blinkdl() -> None:
         "value",
         "output",
     ]
+
+
+def test_t4_low_smem_switches_fla_layers_to_fused_recurrent() -> None:
+    assert should_use_fused_recurrent(compute_capability_major=7, shared_mem_bytes=65536) is True
+    assert should_use_fused_recurrent(compute_capability_major=8, shared_mem_bytes=101376) is False
+
+    class _Layer:
+        def __init__(self, mode: str) -> None:
+            self.mode = mode
+
+    class _Cfg:
+        mode = "chunk"
+
+    class _DummyModel:
+        config = _Cfg()
+
+        def modules(self) -> list[Any]:
+            return [self, _Layer("chunk"), _Layer("chunk"), _Layer("fused_recurrent")]
+
+    m = _DummyModel()
+    switched = apply_fla_low_smem_mode(m)
+    assert switched == 2
+    assert m.config.mode == "fused_recurrent"
