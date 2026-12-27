@@ -32,6 +32,7 @@
 - [x] `runtime/hf_worker.py`：`HFRwkv7Worker`、`ForbiddenPhraseLogitsFilter` 与 parity 校验工具
 
 ## Phase 4：云端 GPU 接力（Colab / 单卡 GPU）
+- [x] `train/synth.py` & `train/dataset.py`：T1–T5 轨迹合成、I1–I8 校验与 BFD packing
 - [ ] `CudaTorchWorker`：全功能运行，完成 S0 零训练 1h→24h 基线
 - [ ] T1–T5 数据流水线 + S1/S2 LoRA SFT + Track D 探针
 - [ ] O4 决策点评估（记忆层 ≥ 85% 则止步 L1/L2，否则推进 O5 夜间 LoRA 巩固）
