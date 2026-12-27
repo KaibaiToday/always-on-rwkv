@@ -20,6 +20,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--tokenizer", choices=["rwkv", "utf8"], default="rwkv")
     parser.add_argument("--vocab-path", default="assets/tokenizer/rwkv_vocab_v20230424.json")
     parser.add_argument("--init-adapter", default=None)
+    parser.add_argument("--epochs", type=int, default=None)
+    parser.add_argument("--pack-max-length", type=int, default=None)
+    parser.add_argument("--lr", type=float, default=None)
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(list(argv) if argv is not None else None)
 
@@ -33,6 +36,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         tokenizer_kind=args.tokenizer,
         vocab_path=args.vocab_path,
         init_adapter_dir=args.init_adapter,
+        epochs_override=args.epochs,
+        pack_max_length_override=args.pack_max_length,
+        lr_override=args.lr,
         dry_run=args.dry_run,
     )
     print(json.dumps(summary, ensure_ascii=False, indent=2))

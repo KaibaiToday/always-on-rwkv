@@ -95,6 +95,8 @@ def parse_lora_sft_config(
     *,
     batch_size: int = 1,
     grad_accum_steps: int = 4,
+    epochs_override: int | None = None,
+    lr_override: float | None = None,
 ) -> LoRASFTConfig:
     """Extract validated LoRA + SFT hyperparameters from a train YAML dict."""
     if batch_size < 1:
@@ -118,9 +120,9 @@ def parse_lora_sft_config(
         lora_alpha=int(l_cfg["alpha"]),
         lora_dropout=float(l_cfg.get("dropout", 0.05)),
         target_modules=tuple(str(x) for x in l_cfg["target_modules"]),
-        learning_rate=float(t_cfg["learning_rate"]),
+        learning_rate=float(lr_override) if lr_override is not None else float(t_cfg["learning_rate"]),
         warmup_ratio=float(t_cfg.get("warmup_ratio", 0.03)),
-        epochs=int(s_cfg.get("epochs", 1)),
+        epochs=int(epochs_override) if epochs_override is not None else int(s_cfg.get("epochs", 1)),
         save_steps=int(t_cfg.get("save_steps", 200)),
         max_length=int(s_cfg["max_length"]),
         batch_size=batch_size,
@@ -558,6 +560,9 @@ def run_lora_sft_training(
     tokenizer_kind: str = "rwkv",
     vocab_path: str | Path = "assets/tokenizer/rwkv_vocab_v20230424.json",
     init_adapter_dir: str | Path | None = None,
+    epochs_override: int | None = None,
+    pack_max_length_override: int | None = None,
+    lr_override: float | None = None,
     dry_run: bool = False,
     backend: SFTTrainBackend | None = None,
 ) -> dict[str, Any]:
@@ -568,6 +573,8 @@ def run_lora_sft_training(
         stage,
         batch_size=batch_size,
         grad_accum_steps=grad_accum_steps,
+        epochs_override=epochs_override,
+        lr_override=lr_override,
     )
     tok: Tokenizer
     if tokenizer_kind == "rwkv":
@@ -606,7 +613,12 @@ def run_lora_sft_training(
         return result
 
     samples = load_samples_jsonl(manifest.dataset_path)
-    packed = pack_bfd(samples, max_length=sft_cfg.max_length)
+    pack_len = (
+        min(sft_cfg.max_length, int(pack_max_length_override))
+        if pack_max_length_override is not None
+        else sft_cfg.max_length
+    )
+    packed = pack_bfd(samples, max_length=pack_len)
     batches = collate_packed_batches(packed, batch_size=sft_cfg.batch_size)
     if not batches:
         raise ValueError("No SFT batches produced for training")

@@ -25,6 +25,11 @@ def test_evaluate_generated_tokens_valid_and_forbidden() -> None:
     assert res_bad["protocol_valid"] is False
     assert "<input" in res_bad["forbidden_hits"]
 
+    xml_tool_ids = tok.encode("思考</think><tool><name>自动回复</name><pri>1</pri></tool>")
+    res_xml = eval_lora_inference.evaluate_generated_tokens(xml_tool_ids, tok)
+    assert res_xml["i7_xml_leak"] is True
+    assert res_xml["protocol_valid"] is False
+
 
 def test_eval_lora_inference_cli_dry_run(tmp_path: Path) -> None:
     out_json = tmp_path / "eval_dry.json"

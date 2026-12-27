@@ -29,7 +29,7 @@ DEFAULT_EVAL_SUITE: tuple[tuple[str, str, str], ...] = (
 
 
 def evaluate_generated_tokens(token_ids: Sequence[int], tokenizer: Tokenizer) -> dict[str, Any]:
-    """Parse model-generated tokens and verify I1/I3 protocol compliance."""
+    """Parse model-generated tokens and verify I1/I3/I7 protocol compliance."""
     decoded = tokenizer.decode(list(token_ids))
     forbidden_hits = [s for s in FORBIDDEN_PHRASES if s in decoded]
 
@@ -39,13 +39,20 @@ def evaluate_generated_tokens(token_ids: Sequence[int], tokenizer: Tokenizer) ->
         parser.push(tid)
     events = parser.take_tool_events()
     tool_outputs = [ev.text for ev in events if ev.status == "ok"]
+    i7_xml_leak = any("<" in t and ">" in t for t in tool_outputs)
+    non_trivial_tool = bool(tool_outputs) and all(len(t.strip()) >= 4 for t in tool_outputs)
 
-    protocol_valid = len(forbidden_hits) == 0 and (len(tool_outputs) > 0 or len(decoded.strip()) > 0)
+    protocol_valid = (
+        len(forbidden_hits) == 0
+        and non_trivial_tool
+        and not i7_xml_leak
+    )
     return {
         "generated_tokens": len(token_ids),
         "decoded_text": decoded,
         "tool_outputs": tool_outputs,
         "forbidden_hits": forbidden_hits,
+        "i7_xml_leak": i7_xml_leak,
         "protocol_valid": protocol_valid,
     }
 
