@@ -1,17 +1,20 @@
 # AGENTS.md — Always-On RWKV 开发与协作规范
 
-本文件是所有 AI Agent 与人类开发者在本仓库工作的**常驻工作手册**。每次开启新会话，请先读本文件与 `PROGRESS.md`。
+本文件是所有 AI Agent 与人类开发者在本仓库工作的**常驻工作手册**。每次开启新会话，**只需先读本文件与 `worklog/INDEX.md`**，其余文档按需查阅。
 
 ---
 
-## 1. 权威文档与边界
+## 1. 权威文档与多文件记忆结构
 
-| 文档 | 地位 | 说明 |
+| 路径 | 地位 | 读取策略 |
 | :--- | :--- | :--- |
-| `ARCHITECTURE.md` | **权威架构（v1.2）** | 协议、五层架构、L1 惊奇度/检索、评测与目录结构均以此为准 |
-| `ONLINE_LEARNING.md` | **在线学习规范（v1.1）** | L0–L4 可行性分级、O4 决策点与 L3 护栏 |
-| `PROGRESS.md` | **活进度看板** | 当前阶段、已完成项、下一步任务与验收命令 |
-| `ALWAYS_ON_RWKV_DESIGN.md` | 已废弃草案 | 仅作早期背景参考，其中 2.9B / `<tick/>` / `remote_llm` / JSON 工具调用均作废 |
+| `worklog/INDEX.md` | **会话极简入口** | 每次新会话必读（保持 ≤30 行） |
+| `worklog/ROADMAP.md` | 阶段任务清单 | 认领新任务或勾选完成项时读取 |
+| `worklog/DECISIONS.md` | 决策与踩坑记录 | 做架构/环境决策或遇到新坑时查阅/追加 |
+| `worklog/sessions/*.md` | 单次会话日志 | 仅按需回溯，**不要**全量读取历史日志 |
+| `ARCHITECTURE.md` | **权威架构（v1.2）** | 实现具体模块时按章节查阅 |
+| `ONLINE_LEARNING.md` | **在线学习规范（v1.1）** | 涉及 L1/L2/L3 与 O4 决策点时查阅 |
+| `ALWAYS_ON_RWKV_DESIGN.md` | 已废弃草案 | 仅作早期参考，其中 2.9B / `<tick/>` / `remote_llm` / JSON 工具调用均作废 |
 
 ---
 
@@ -29,9 +32,9 @@
 
 ## 3. 可持续 Agent 工作流（单会话标准闭环）
 
-每次开发任务严格遵循 **小步垂直切片（Vertical Slice）** 原则，避免一次改动过大导致上下文失控：
+每次开发任务严格遵循 **小步垂直切片（Vertical Slice）** 原则，避免一次改动过大或上下文膨胀：
 
-1. **接手（Orient）**：读取 `PROGRESS.md` 确认当前 Phase 与下一条待办，不凭空猜测进度。
+1. **接手（Orient）**：只读 `worklog/INDEX.md` 确认当前焦点；需要选任务时再读 `worklog/ROADMAP.md`。
 2. **定界（Scope）**：每次只认领 **1 个可独立验收的模块或特性**，明确输入/输出与不变式。
 3. **实现（Build）**：
    * 保持 `always_on/core/` 为**纯函数、零重型依赖**，确保训练 / 仿真 / 线上共用同一份 `StreamAssembler`。
@@ -40,8 +43,9 @@
    * 在 `.ai00-venv` 中运行 `pytest`（至少覆盖新增逻辑与协议不变式 I1–I8）。
    * 绝不提交未通过测试的代码。
 5. **交接（Handoff）**：
-   * 更新 `PROGRESS.md`（勾选已完成项、记录实测数据或新发现的坑、写明下一会话起点）。
-   * 执行小粒度 `git commit`，commit message 采用 `<phase>/<scope>: <summary>`（如 `p0/scaffold: init always_on package and worker contract`）。
+   * 新建一条简短会话日志 `worklog/sessions/YYYY-MM-DD-NNN-<slug>.md`（10–20 行）。
+   * 更新 `worklog/INDEX.md`（仅更新焦点、最近完成与下一步，保持极简）与 `worklog/ROADMAP.md` 勾选状态；如有新决策/踩坑则追加到 `worklog/DECISIONS.md`。
+   * 执行小粒度 `git commit`，commit message 采用 `<phase>/<scope>: <summary>`（如 `p1/core: implement protocol and stream assembler`）。
 
 ---
 
