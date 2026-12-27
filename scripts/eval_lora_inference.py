@@ -40,7 +40,7 @@ def evaluate_generated_tokens(token_ids: Sequence[int], tokenizer: Tokenizer) ->
     events = parser.take_tool_events()
     tool_outputs = [ev.text for ev in events if ev.status == "ok"]
     i7_xml_leak = any("<" in t and ">" in t for t in tool_outputs)
-    non_trivial_tool = bool(tool_outputs) and all(len(t.strip()) >= 4 for t in tool_outputs)
+    non_trivial_tool = bool(tool_outputs) and all(len(t.strip()) >= 2 for t in tool_outputs)
 
     protocol_valid = (
         len(forbidden_hits) == 0

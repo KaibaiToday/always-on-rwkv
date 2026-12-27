@@ -3,8 +3,8 @@
 > 每次新会话**只需读取本文件与 `AGENTS.md`**；历史会话与长清单按需查阅，不默认全量加载。
 
 * **当前阶段**：Slice L（S0–S5 课程学习编排与最终全量门禁）
-* **当前焦点**：正在云端 L4 执行多步 S1→S2→S3 课程训练与 5 层闭环实测
-* **最近完成**：[2026-12-28-055-step-scaling-strict-eval-live-exec.md](sessions/2026-12-28-055-step-scaling-strict-eval-live-exec.md)（步数控制、严格 I7 评测与 `eval_live_executive.py`，128 passed）
+* **当前焦点**：正在云端 L4 运行 `eval_hf_parity` 与最终 S3 套件复测
+* **最近完成**：[2026-12-28-056-l4-parity-and-s3-eval.md](sessions/2026-12-28-056-l4-parity-and-s3-eval.md)（S1–S3 课程提升至 100% tool_emit_rate + `eval_hf_parity.py`，129 passed）
 * **下一步**：在 Colab 打开 `notebooks/colab_a100_quickstart.ipynb` 并按单元顺序执行实跑与门禁验收
 * **索引**：
   * 完整阶段清单：[ROADMAP.md](ROADMAP.md)
