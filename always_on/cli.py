@@ -13,12 +13,15 @@ from typing import Sequence
 from always_on.app import build_runtime
 from always_on.core.assembler import StreamAssembler, Utf8ByteTokenizer
 from always_on.core.state import StateManager, StateVersion
+from always_on.eval.ablation import render_ablation_markdown, run_memory_ablation
 from always_on.eval.bench import ChecklistItem, ReactiveBench, TrackResult
+from always_on.eval.library import run_50_scenario_suite
 from always_on.eval.report import render_markdown_report
 from always_on.eval.scenarios import run_full_bench
 from always_on.expression.outbox import Outbox
 from always_on.immunity.ladder import ImmunityLadder
 from always_on.immunity.monitor import ImmunityMonitor
+from always_on.immunity.telemetry import summarize_telemetry
 from always_on.memory import Consolidator, EpisodicLog, MemoStore, RecallEngine, ValueGate
 from always_on.perception.adapters import EnvAggregator
 from always_on.runtime.bus import InputBus
@@ -89,6 +92,8 @@ def run_mini_bench(suite: str = "mini") -> list[TrackResult]:
     """Run mini-ReactiveBench Tracks A-D and return results."""
     if suite == "full":
         return run_full_bench()
+    if suite == "50":
+        return run_50_scenario_suite()
     sim = Simulator()
     bench = ReactiveBench()
 
@@ -220,12 +225,42 @@ def _cmd_inspect_log(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_ablation(args: argparse.Namespace) -> int:
+    entries = run_memory_ablation()
+    md = render_ablation_markdown(entries)
+    print(md)
+    if args.md_out:
+        out = Path(args.md_out)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(md, encoding="utf-8")
+    return 0
+
+
+def _cmd_corpus(args: argparse.Namespace) -> int:
+    from scripts.export_training_corpus import export_corpus
+
+    stats = export_corpus(
+        output_dir=args.output_dir,
+        samples_per_task=args.samples_per_task,
+        max_length=args.max_length,
+        tokenizer_kind=args.tokenizer,
+    )
+    print(json.dumps(stats, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_telemetry(args: argparse.Namespace) -> int:
+    summary = summarize_telemetry(args.path)
+    print(json.dumps(asdict(summary), ensure_ascii=False, indent=2))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="always_on.cli", description="Always-On RWKV CLI")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_bench = sub.add_parser("bench", help="Run mini-ReactiveBench evaluation")
-    p_bench.add_argument("--suite", choices=["mini", "full"], default="mini")
+    p_bench.add_argument("--suite", choices=["mini", "full", "50"], default="mini")
     p_bench.add_argument("--json-out", default=None)
     p_bench.add_argument("--md-out", default=None)
 
@@ -249,6 +284,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_chat.add_argument("--steps-per-input", type=int, default=15)
     p_chat.add_argument("--inputs", nargs="*", default=[])
     p_chat.add_argument("--log-dir", default=None)
+
+    p_abl = sub.add_parser("ablation", help="Run memory-layer ablation comparison")
+    p_abl.add_argument("--md-out", default=None)
+
+    p_corp = sub.add_parser("corpus", help="Export validated T1-T5 training corpus")
+    p_corp.add_argument("--output-dir", default="logs/corpus")
+    p_corp.add_argument("--samples-per-task", type=int, default=4)
+    p_corp.add_argument("--max-length", type=int, default=2048)
+    p_corp.add_argument("--tokenizer", choices=["rwkv", "utf8"], default="rwkv")
+
+    p_tel = sub.add_parser("telemetry", help="Summarize immunity telemetry JSONL")
+    p_tel.add_argument("--path", required=True)
     return parser
 
 
@@ -263,6 +310,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _cmd_inspect_log(args)
     if args.command == "chat":
         return _cmd_chat(args)
+    if args.command == "ablation":
+        return _cmd_ablation(args)
+    if args.command == "corpus":
+        return _cmd_corpus(args)
+    if args.command == "telemetry":
+        return _cmd_telemetry(args)
     return 2
 
 
