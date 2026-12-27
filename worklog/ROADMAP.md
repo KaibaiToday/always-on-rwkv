@@ -10,8 +10,8 @@
 - [ ] （可选）实测本机 `ai00-server.exe` 加载 `model.st` 的推理速率（tok/s）与内存占用
 
 ## Phase 1：纯逻辑内核 + Mock 闭环（本地，零 GPU）
-- [ ] `core/protocol.py`：10 个标签常量、属性渲染、禁止串定义
-- [ ] `core/assembler.py`：唯一 `StreamAssembler`（支持 `<env>` / `<input>` / `<recall>` / `<tool_result>` 与 `content_span`）
+- [x] `core/protocol.py`：10 个标签常量、属性渲染、禁止串定义
+- [x] `core/assembler.py`：唯一 `StreamAssembler`（支持 `<env>` / `<input>` / `<recall>` / `<tool_result>` 与 `content_span`）
 - [ ] `core/state.py`：快照数据结构、版本哈希绑定、环形缓冲（支持本地小容量）
 - [ ] `runtime/parser.py`：流式容错 Parser（`OUTSIDE / THINK / TOOL / MEMO`）
 - [ ] `runtime/bus.py` & `perception/`：优先级队列、去抖合并、EnvAggregator
