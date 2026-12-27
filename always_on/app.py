@@ -13,6 +13,7 @@ from always_on.core.state import StateManager, StateVersion
 from always_on.expression.outbox import Outbox
 from always_on.immunity.ladder import ImmunityLadder
 from always_on.immunity.monitor import ImmunityMonitor
+from always_on.immunity.telemetry import TelemetryLogger
 from always_on.memory.consolidate import Consolidator
 from always_on.memory.gate import ValueGate
 from always_on.memory.log import EpisodicLog
@@ -178,6 +179,7 @@ def build_runtime(
         memo_store=memo_store,
         consolidator=consolidator,
         stream_log_path=(log_root / "stream.jsonl") if log_root is not None else None,
+        telemetry_logger=TelemetryLogger(log_root / "telemetry.jsonl") if log_root is not None else None,
     )
     return RuntimeBundle(
         executive=executive,

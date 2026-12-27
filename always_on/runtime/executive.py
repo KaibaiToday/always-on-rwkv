@@ -62,6 +62,7 @@ class Executive:
         memo_store: Any | None = None,
         consolidator: Any | None = None,
         stream_log_path: str | Path | None = None,
+        telemetry_logger: Any | None = None,
     ) -> None:
         self.worker = worker
         self.assembler = assembler
@@ -88,6 +89,7 @@ class Executive:
         self.memo_store = memo_store
         self.consolidator = consolidator
         self.stream_log_path = Path(stream_log_path) if stream_log_path is not None else None
+        self.telemetry_logger = telemetry_logger
 
         self.state: Any = worker.initial_state()
         self.goal: str = ""
@@ -95,6 +97,8 @@ class Executive:
         self.booted: bool = False
         self.last_snapshot_ts: float = 0.0
         self.last_consolidation_ts: float = 0.0
+        self._last_telemetry_ts: float = 0.0
+        self._memo_due_notified: bool = False
         self.consolidation_count: int = 0
         self.injected_obs_count: int = 0
         self._tool_event_seq: int = 0
@@ -300,6 +304,16 @@ class Executive:
                 preempted = True
             elif self.env_due(now):
                 self._inject_env(now)
+            elif (
+                self.consolidator is not None
+                and not self._memo_due_notified
+                and self.consolidator.is_due(
+                    tokens_since_memo=self.env_agg.tokens_since_memo,
+                    elapsed_s=now - self.last_consolidation_ts,
+                )
+            ):
+                self._inject_env(now, budget="memo_due")
+                self._memo_due_notified = True
 
         # 3. Step model by 1 token
         step_res = self.worker.step(self.state, self.sampling)
@@ -336,20 +350,34 @@ class Executive:
                 if self.memo_store is not None:
                     self.memo_store.store_raw(raw_memo)
                 self.env_agg.on_memo_saved()
+                self.env_agg.set_budget(None)
+                self._memo_due_notified = False
                 self.last_consolidation_ts = now
                 self.consolidation_count += 1
-                snap = self.worker.snapshot(self.state)
-                snap.wall_clock = now
-                snap.injected_obs_count = self.injected_obs_count
-                self.state_mgr.save_checkpoint(f"memo_{self.consolidation_count}", snap)
+                if self.worker.capabilities.supports_state_snapshot:
+                    snap = self.worker.snapshot(self.state)
+                    snap.wall_clock = now
+                    snap.injected_obs_count = self.injected_obs_count
+                    self.state_mgr.save_checkpoint(f"memo_{self.consolidation_count}", snap)
 
         # 6. Immunity check & intervention
         lvl = self.monitor.level(now)
         if lvl != ImmunityLevel.OK:
             immunity_action = self._handle_immunity(lvl, now)
 
+        if self.telemetry_logger is not None and (
+            lvl != ImmunityLevel.OK or (now - self._last_telemetry_ts) >= 5.0
+        ):
+            self.telemetry_logger.record(
+                now=now,
+                metrics=self.monitor.metrics(now),
+                level=lvl,
+                action=immunity_action,
+            )
+            self._last_telemetry_ts = now
+
         # 7. Ring snapshot
-        if (now - self.last_snapshot_ts) >= self.snapshot_period_s:
+        if self.worker.capabilities.supports_state_snapshot and (now - self.last_snapshot_ts) >= self.snapshot_period_s:
             snap = self.worker.snapshot(self.state)
             snap.wall_clock = now
             snap.injected_obs_count = self.injected_obs_count
