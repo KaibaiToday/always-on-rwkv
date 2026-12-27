@@ -27,14 +27,18 @@
 - [x] `sim/`：离散事件仿真器（共用 `StreamAssembler` 与 `SurpriseGate`）
 - [x] `eval/`：mini-ReactiveBench Track A–D 评测与 checklist 判分器
 
-## Phase 3：本地真实模型联调（本地折中）
+## Phase 3：本地真实模型联调与运维可观测性（本地折中）
 - [x] `core/rwkv_tokenizer.py` & `Ai00HttpWorker`：真实 RWKV World 分词器与 `ai00-server` 适配器
-- [x] `app.py` & `cli.py`：配置驱动运行时工厂与 CLI（`bench` / `run` / `inspect-log`）
-- [x] `runtime/hf_worker.py`：`HFRwkv7Worker`、`ForbiddenPhraseLogitsFilter` 与 parity 校验工具
+- [x] `app.py` & `cli.py`：配置驱动运行时工厂与 CLI（`bench` / `run` / `chat` / `ablation` / `corpus` / `telemetry` / `inspect-state`）
+- [x] `runtime/hf_worker.py` & `hf_loader.py`：`HFRwkv7Worker`、`ForbiddenPhraseLogitsFilter`、完整性校验与 parity 工具
+- [x] `runtime/live_server.py`、`budget.py`、`checkpoint_inspector.py` & `session.py`：HTTP 控制面、令牌预算控制器、快照诊断与交互会话
+- [x] `memory/hybrid_recall.py` & `immunity/telemetry.py`：BM25+语义 RRF 混合检索与 JSONL 遥测聚合
 
 ## Phase 4：云端 GPU 接力（Colab / 单卡 GPU）
 - [x] `train/synth.py` & `train/dataset.py`：T1–T5 轨迹合成、I1–I8 校验与 BFD packing
 - [x] `train/rewards.py` & `consolidate_l3.py`：分类型可验证奖励与 L3 回归否决护栏
-- [ ] `CudaTorchWorker`：全功能运行，完成 S0 零训练 1h→24h 基线
-- [ ] T1–T5 数据流水线 + S1/S2 LoRA SFT + Track D 探针
+- [x] `train/sft_trainer.py`、`grpo_trainer.py`、`raft_loop.py` & `curriculum.py`：S1–S5 离线干跑与课程编排器
+- [x] `eval/library.py`、`ablation.py`、`drift_probe.py`、`thresholds.py` & `scripts/cloud_*.py`：50 场景库、消融、漂移探针、§10.4 门禁与云端启动脚本（`--dry-run` 已验证）
+- [ ] `CudaTorchWorker`：云端 GPU 全功能运行，完成 S0 零训练 1h→24h 基线
+- [ ] T1–T5 数据流水线 + S1/S2 LoRA SFT + S4 GRPO + S5 RAFT 云端实跑
 - [ ] O4 决策点评估（记忆层 ≥ 85% 则止步 L1/L2，否则推进 O5 夜间 LoRA 巩固）
