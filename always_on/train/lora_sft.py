@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 import importlib
+import inspect
 import json
 import math
 from pathlib import Path
@@ -241,6 +242,127 @@ def patch_fla_triton_configs_for_low_smem() -> int:
     return total_patched
 
 
+def make_pytorch_rwkv7_fallback(torch_mod: Any) -> tuple[Any, str]:
+    """Build a differentiable pure-PyTorch RWKV-7 fallback avoiding 96KB Triton smem on T4."""
+    naive_fn: Any = None
+    for mod_name in ("fla.ops.rwkv7.naive", "fla.ops.rwkv7"):
+        try:
+            mod = importlib.import_module(mod_name)
+            naive_fn = getattr(mod, "naive_recurrent_rwkv7", None)
+            if naive_fn is not None:
+                break
+        except ImportError:
+            continue
+
+    if naive_fn is not None:
+        sig = inspect.signature(naive_fn)
+        supported = set(sig.parameters.keys())
+
+        def _fla_naive_wrapper(
+            r: Any,
+            w: Any,
+            k: Any,
+            v: Any,
+            a: Any,
+            b: Any,
+            scale: float = 1.0,
+            initial_state: Any = None,
+            output_final_state: bool = False,
+            cu_seqlens: Any = None,
+            head_first: bool = False,
+            **kwargs: Any,
+        ) -> Any:
+            call_kw: dict[str, Any] = {}
+            for name, val in (
+                ("scale", scale),
+                ("initial_state", initial_state),
+                ("output_final_state", output_final_state),
+                ("cu_seqlens", cu_seqlens),
+                ("head_first", head_first),
+            ):
+                if name in supported:
+                    call_kw[name] = val
+            return naive_fn(r, w, k, v, a, b, **call_kw)
+
+        return _fla_naive_wrapper, "fla.naive_recurrent_rwkv7"
+
+    def _pure_torch_rwkv7(
+        r: Any,
+        w: Any,
+        k: Any,
+        v: Any,
+        a: Any,
+        b: Any,
+        scale: float = 1.0,
+        initial_state: Any = None,
+        output_final_state: bool = False,
+        cu_seqlens: Any = None,
+        head_first: bool = False,
+        **kwargs: Any,
+    ) -> Any:
+        torch = torch_mod
+        orig_dtype = r.dtype
+        if head_first:
+            # [B, H, T, K] -> [B, T, H, K]
+            r, w, k, v, a, b = (t.transpose(1, 2) for t in (r, w, k, v, a, b))
+
+        bsz, seq_len, n_heads, k_dim = r.shape
+        v_dim = v.shape[-1]
+        state = (
+            initial_state.to(torch.float32)
+            if initial_state is not None
+            else torch.zeros((bsz, n_heads, k_dim, v_dim), device=r.device, dtype=torch.float32)
+        )
+        outs: list[Any] = []
+        for t in range(seq_len):
+            rt = r[:, t].to(torch.float32) * scale
+            wt = torch.exp(w[:, t].to(torch.float32))
+            kt = k[:, t].to(torch.float32)
+            vt = v[:, t].to(torch.float32)
+            at = a[:, t].to(torch.float32)
+            bt = b[:, t].to(torch.float32)
+
+            # DPLR state update: S = S * exp(w) + S @ a^T @ b + k^T @ v
+            sa = torch.einsum("bhkv,bhk->bhv", state, at)
+            state = (
+                state * wt.unsqueeze(-1)
+                + torch.einsum("bhk,bhv->bhkv", bt, sa)
+                + torch.einsum("bhk,bhv->bhkv", kt, vt)
+            )
+            ot = torch.einsum("bhkv,bhk->bhv", state, rt)
+            outs.append(ot)
+
+        out = torch.stack(outs, dim=1).to(orig_dtype)
+        if head_first:
+            out = out.transpose(1, 2)
+        return out, (state if output_final_state else None)
+
+    return _pure_torch_rwkv7, "pytorch_rwkv7_fallback"
+
+
+def install_t4_rwkv7_fallback(
+    torch_mod: Any,
+    *,
+    target_modules: Sequence[Any] | None = None,
+) -> str:
+    """Replace `chunk_rwkv7` with a T4-safe differentiable PyTorch fallback."""
+    fallback_fn, label = make_pytorch_rwkv7_fallback(torch_mod)
+    if target_modules is not None:
+        mods = list(target_modules)
+    else:
+        mods = []
+        for mod_name in ("fla.layers.rwkv7", "fla.ops.rwkv7", "fla.ops.rwkv7.chunk"):
+            try:
+                mods.append(importlib.import_module(mod_name))
+            except ImportError:
+                continue
+
+    for mod in mods:
+        if hasattr(mod, "chunk_rwkv7"):
+            setattr(mod, "chunk_rwkv7", fallback_fn)
+    return label
+
+
 def cosine_warmup_lr(
     step: int,
     total_steps: int,
@@ -332,10 +454,11 @@ class _TorchPeftSFTBackend:
             if should_use_fused_recurrent(compute_capability_major=major, shared_mem_bytes=smem):
                 switched = apply_fla_low_smem_mode(base_model)
                 patched_kernels = patch_fla_triton_configs_for_low_smem()
+                fallback_name = install_t4_rwkv7_fallback(torch)
                 print(
                     f"[lora_sft] Low shared-memory GPU (SM {major}, smem={smem}B): "
-                    f"switched {switched} RWKV7 layers to fused_recurrent, "
-                    f"patched {patched_kernels} Triton autotuners"
+                    f"switched {switched} RWKV7 layers, patched {patched_kernels} Triton tuners, "
+                    f"installed {fallback_name}"
                 )
 
         if sft_cfg.gradient_checkpointing:

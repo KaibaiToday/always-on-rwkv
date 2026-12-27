@@ -15,6 +15,7 @@ from always_on.train.lora_sft import (
     clamp_triton_autotuner_configs,
     compute_masked_causal_ce,
     cosine_warmup_lr,
+    install_t4_rwkv7_fallback,
     parse_lora_sft_config,
     resolve_lora_target_modules,
     run_lora_sft_training,
@@ -206,3 +207,15 @@ def test_clamp_triton_autotuner_configs_for_t4() -> None:
     assert patched == 3
     assert all(c.num_stages <= 1 for c in tuner.configs)
     assert all(c.kwargs["BK"] <= 32 and c.kwargs["BT"] <= 32 for c in tuner.configs)
+
+
+def test_install_t4_rwkv7_fallback_patches_module() -> None:
+    class _DummyMod:
+        def chunk_rwkv7(self, *args: Any, **kwargs: Any) -> None:
+            raise RuntimeError("should be replaced")
+
+    mod = _DummyMod()
+    orig = mod.chunk_rwkv7
+    label = install_t4_rwkv7_fallback(None, target_modules=[mod])
+    assert label in ("fla.naive_recurrent_rwkv7", "pytorch_rwkv7_fallback")
+    assert mod.chunk_rwkv7 is not orig
