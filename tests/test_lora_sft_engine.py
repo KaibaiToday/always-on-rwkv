@@ -1,0 +1,111 @@
+"""Tests for the Cloud A100 LoRA SFT engine (pure-Python + injected backend)."""
+
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+from typing import Any
+
+from always_on.train.cloud_runner import load_train_config
+from always_on.train.lora_sft import (
+    build_peft_lora_kwargs,
+    compute_masked_causal_ce,
+    cosine_warmup_lr,
+    parse_lora_sft_config,
+    run_lora_sft_training,
+)
+from always_on.train.sft_trainer import SFTBatch
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class _FakeSFTBackend:
+    def __init__(self) -> None:
+        self.lrs: list[float] = []
+        self.saved: list[tuple[Path, int]] = []
+
+    def train_step(self, batch: SFTBatch, *, lr: float, step_idx: int) -> float:
+        assert len(batch.input_ids) >= 1
+        self.lrs.append(lr)
+        return max(0.05, 1.5 - 0.1 * step_idx)
+
+    def save_checkpoint(self, ckpt_dir: Path, step: int, meta: dict[str, Any]) -> None:
+        ckpt_dir.mkdir(parents=True, exist_ok=True)
+        (ckpt_dir / "trainer_state.json").write_text(
+            json.dumps({"step": step, **meta}, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        self.saved.append((ckpt_dir, step))
+
+
+def test_parse_lora_sft_config_and_peft_kwargs() -> None:
+    cfg = load_train_config(ROOT / "configs" / "train_lora_a100.yaml")
+    for stage, expected_len in (("S1", 4096), ("S2", 8192), ("S3", 16384)):
+        sft_cfg = parse_lora_sft_config(cfg, stage, batch_size=2, grad_accum_steps=8)
+        assert sft_cfg.max_length == expected_len
+        assert sft_cfg.batch_size == 2
+        assert sft_cfg.grad_accum_steps == 8
+        peft_kw = build_peft_lora_kwargs(sft_cfg)
+        assert peft_kw["r"] == 32
+        assert peft_kw["lora_alpha"] == 64
+        assert peft_kw["task_type"] == "CAUSAL_LM"
+        assert "receptance" in peft_kw["target_modules"]
+
+
+def test_compute_masked_causal_ce_respects_loss_mask() -> None:
+    logits = [
+        [2.0, 0.0, 0.0],  # predicts token at pos 1 (masked out -> ignored)
+        [0.0, 2.0, 0.0],  # predicts token at pos 2 (active -> target=1)
+        [0.0, 0.0, 2.0],
+    ]
+    token_ids = [0, 2, 1]
+    loss_mask = [0, 0, 1]
+    ce = compute_masked_causal_ce(logits, token_ids, loss_mask)
+    expected = -(2.0 - math.log(math.exp(2.0) + 2.0))
+    assert abs(ce - expected) < 1e-6
+
+    assert compute_masked_causal_ce(logits, token_ids, [0, 0, 0]) == 0.0
+
+
+def test_cosine_warmup_lr_bounds() -> None:
+    lr0 = cosine_warmup_lr(0, 100, 1e-4, warmup_ratio=0.1)
+    lr9 = cosine_warmup_lr(9, 100, 1e-4, warmup_ratio=0.1)
+    lr_end = cosine_warmup_lr(100, 100, 1e-4, warmup_ratio=0.1)
+    assert 0.0 < lr0 < lr9 <= 1e-4
+    assert abs(lr_end) < 1e-12
+
+
+def test_run_lora_sft_training_with_backend_and_resume(tmp_path: Path) -> None:
+    out_dir = tmp_path / "sft_run"
+    backend1 = _FakeSFTBackend()
+    res1 = run_lora_sft_training(
+        train_config_path=ROOT / "configs" / "train_lora_a100.yaml",
+        stage="S1",
+        output_dir=out_dir,
+        samples_per_task=2,
+        batch_size=1,
+        grad_accum_steps=2,
+        dry_run=False,
+        backend=backend1,
+    )
+    assert res1["dry_run"] is False
+    assert res1["resumed_from"] is None
+    assert res1["steps_completed"] >= 2
+    assert Path(res1["final_checkpoint"], "trainer_state.json").exists()
+    assert (out_dir / "adapter_final" / "trainer_state.json").exists()
+
+    # Second run on same output_dir should auto-detect checkpoint-* for resume
+    backend2 = _FakeSFTBackend()
+    res2 = run_lora_sft_training(
+        train_config_path=ROOT / "configs" / "train_lora_a100.yaml",
+        stage="S1",
+        output_dir=out_dir,
+        samples_per_task=2,
+        batch_size=1,
+        grad_accum_steps=2,
+        dry_run=False,
+        backend=backend2,
+    )
+    assert res2["resumed_from"] is not None
+    assert "checkpoint-" in str(res2["resumed_from"])

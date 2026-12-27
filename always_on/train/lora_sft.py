@@ -1,0 +1,307 @@
+"""Cloud A100 PyTorch/PEFT masked-loss LoRA SFT engine (§10.3 & §11.3)."""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+import json
+import math
+from pathlib import Path
+from typing import Any, Protocol, Sequence
+
+from always_on.train.cloud_runner import load_train_config, prepare_cloud_bundle
+from always_on.train.dataset import load_samples_jsonl, pack_bfd
+from always_on.train.sft_trainer import SFTBatch, collate_packed_batches
+
+
+@dataclass(frozen=True)
+class LoRASFTConfig:
+    """Resolved LoRA SFT hyperparameters for a single curriculum stage."""
+
+    stage: str
+    base_model: str
+    dtype: str
+    lora_r: int
+    lora_alpha: int
+    lora_dropout: float
+    target_modules: tuple[str, ...]
+    learning_rate: float
+    warmup_ratio: float
+    epochs: int
+    save_steps: int
+    max_length: int
+    batch_size: int
+    grad_accum_steps: int
+
+
+class SFTTrainBackend(Protocol):
+    """Pluggable training backend so local tests run without CUDA/torch."""
+
+    def train_step(self, batch: SFTBatch, *, lr: float, step_idx: int) -> float: ...
+
+    def save_checkpoint(self, ckpt_dir: Path, step: int, meta: dict[str, Any]) -> None: ...
+
+
+def parse_lora_sft_config(
+    cfg: dict[str, Any],
+    stage: str,
+    *,
+    batch_size: int = 1,
+    grad_accum_steps: int = 4,
+) -> LoRASFTConfig:
+    """Extract validated LoRA + SFT hyperparameters from a train YAML dict."""
+    if batch_size < 1:
+        raise ValueError("batch_size must be >= 1")
+    if grad_accum_steps < 1:
+        raise ValueError("grad_accum_steps must be >= 1")
+
+    m_cfg = cfg["model"]
+    l_cfg = cfg["lora"]
+    t_cfg = cfg["training"]
+    curr = cfg["curriculum"]
+    if stage not in curr:
+        raise KeyError(f"Unknown curriculum stage: {stage!r}")
+    s_cfg = curr[stage]
+
+    return LoRASFTConfig(
+        stage=stage,
+        base_model=str(m_cfg["base_id"]),
+        dtype=str(m_cfg.get("dtype", "bf16")),
+        lora_r=int(l_cfg["r"]),
+        lora_alpha=int(l_cfg["alpha"]),
+        lora_dropout=float(l_cfg.get("dropout", 0.05)),
+        target_modules=tuple(str(x) for x in l_cfg["target_modules"]),
+        learning_rate=float(t_cfg["learning_rate"]),
+        warmup_ratio=float(t_cfg.get("warmup_ratio", 0.03)),
+        epochs=int(s_cfg.get("epochs", 1)),
+        save_steps=int(t_cfg.get("save_steps", 200)),
+        max_length=int(s_cfg["max_length"]),
+        batch_size=batch_size,
+        grad_accum_steps=grad_accum_steps,
+    )
+
+
+def build_peft_lora_kwargs(sft_cfg: LoRASFTConfig) -> dict[str, Any]:
+    """Build keyword arguments compatible with `peft.LoraConfig(...)`."""
+    return {
+        "r": sft_cfg.lora_r,
+        "lora_alpha": sft_cfg.lora_alpha,
+        "lora_dropout": sft_cfg.lora_dropout,
+        "target_modules": list(sft_cfg.target_modules),
+        "bias": "none",
+        "task_type": "CAUSAL_LM",
+    }
+
+
+def cosine_warmup_lr(
+    step: int,
+    total_steps: int,
+    base_lr: float,
+    warmup_ratio: float = 0.03,
+) -> float:
+    """Compute linear-warmup + cosine-decay learning rate for `step` (0-indexed)."""
+    if total_steps <= 0:
+        raise ValueError("total_steps must be > 0")
+    warmup_steps = max(1, int(total_steps * warmup_ratio)) if warmup_ratio > 0 else 0
+    if warmup_steps > 0 and step < warmup_steps:
+        return base_lr * float(step + 1) / float(warmup_steps)
+    denom = max(1, total_steps - warmup_steps)
+    progress = min(1.0, max(0.0, float(step - warmup_steps) / float(denom)))
+    return base_lr * 0.5 * (1.0 + math.cos(math.pi * progress))
+
+
+def compute_masked_causal_ce(
+    logits_seq: Sequence[Sequence[float]],
+    token_ids: Sequence[int],
+    loss_mask: Sequence[int],
+) -> float:
+    """Pure-Python shifted causal cross-entropy over positions where `loss_mask[t+1] == 1`."""
+    if len(logits_seq) != len(token_ids) or len(token_ids) != len(loss_mask):
+        raise ValueError("logits_seq, token_ids, and loss_mask must have equal length")
+    total_nll = 0.0
+    count = 0
+    for t in range(len(token_ids) - 1):
+        if loss_mask[t + 1] != 1:
+            continue
+        logits = logits_seq[t]
+        target = token_ids[t + 1]
+        max_l = max(logits)
+        exps = [math.exp(v - max_l) for v in logits]
+        sum_exp = sum(exps)
+        log_prob = (logits[target] - max_l) - math.log(sum_exp)
+        total_nll -= log_prob
+        count += 1
+    return (total_nll / count) if count > 0 else 0.0
+
+
+def masked_causal_ce_torch(logits: Any, input_ids: Any, loss_mask: Any, torch_mod: Any) -> Any:
+    """Vectorized PyTorch shifted cross-entropy ignoring positions where `loss_mask[:, 1:] == 0`."""
+    shift_logits = logits[:, :-1, :].contiguous()
+    shift_targets = input_ids[:, 1:].contiguous()
+    shift_mask = loss_mask[:, 1:].contiguous()
+    masked_targets = shift_targets.masked_fill(shift_mask == 0, -100)
+    return torch_mod.nn.functional.cross_entropy(
+        shift_logits.view(-1, shift_logits.size(-1)),
+        masked_targets.view(-1),
+        ignore_index=-100,
+    )
+
+
+class _TorchPeftSFTBackend:
+    """Lazy-imported PyTorch + Transformers + PEFT backend for Cloud A100 runs."""
+
+    def __init__(self, sft_cfg: LoRASFTConfig, resume_checkpoint: str | None = None) -> None:
+        try:
+            import torch
+            from transformers import AutoModelForCausalLM
+            from peft import LoraConfig, PeftModel, get_peft_model
+        except ImportError as exc:
+            raise SystemExit(
+                f"Missing cloud GPU training dependency ({exc}). Use --dry-run locally or install `.[cloud-gpu]`."
+            ) from exc
+
+        self._torch = torch
+        self._cfg = sft_cfg
+        dtype = torch.bfloat16 if sft_cfg.dtype == "bf16" else torch.float16
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+
+        base_model = AutoModelForCausalLM.from_pretrained(
+            sft_cfg.base_model,
+            torch_dtype=dtype,
+            trust_remote_code=True,
+        )
+        if resume_checkpoint:
+            self._model = PeftModel.from_pretrained(base_model, resume_checkpoint, is_trainable=True)
+        else:
+            lora_cfg = LoraConfig(**build_peft_lora_kwargs(sft_cfg))
+            self._model = get_peft_model(base_model, lora_cfg)
+
+        self._model.to(device)
+        self._model.train()
+        self._device = device
+        self._optimizer = torch.optim.AdamW(self._model.parameters(), lr=sft_cfg.learning_rate)
+        self._accum_counter = 0
+
+    def train_step(self, batch: SFTBatch, *, lr: float, step_idx: int) -> float:
+        torch = self._torch
+        for pg in self._optimizer.param_groups:
+            pg["lr"] = lr
+
+        input_ids = torch.tensor(batch.input_ids, dtype=torch.long, device=self._device)
+        labels = torch.tensor(batch.labels, dtype=torch.long, device=self._device)
+        loss_mask = (labels != -100).to(dtype=torch.long)
+        attention_mask = torch.tensor(batch.attention_mask, dtype=torch.long, device=self._device)
+
+        outputs = self._model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False)
+        loss = masked_causal_ce_torch(outputs.logits, input_ids, loss_mask, torch)
+        scaled_loss = loss / float(self._cfg.grad_accum_steps)
+        scaled_loss.backward()
+        self._accum_counter += 1
+
+        if self._accum_counter % self._cfg.grad_accum_steps == 0:
+            self._optimizer.step()
+            self._optimizer.zero_grad(set_to_none=True)
+
+        return float(loss.detach().cpu().item())
+
+    def save_checkpoint(self, ckpt_dir: Path, step: int, meta: dict[str, Any]) -> None:
+        ckpt_dir.mkdir(parents=True, exist_ok=True)
+        self._model.save_pretrained(str(ckpt_dir))
+        (ckpt_dir / "trainer_state.json").write_text(
+            json.dumps({"step": step, **meta}, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+
+
+def run_lora_sft_training(
+    *,
+    train_config_path: str | Path,
+    stage: str,
+    output_dir: str | Path,
+    samples_per_task: int = 4,
+    batch_size: int = 1,
+    grad_accum_steps: int = 4,
+    dry_run: bool = False,
+    backend: SFTTrainBackend | None = None,
+) -> dict[str, Any]:
+    """Prepare BFD-packed dataset and run (or dry-run) masked-loss LoRA SFT."""
+    cfg = load_train_config(train_config_path)
+    sft_cfg = parse_lora_sft_config(
+        cfg,
+        stage,
+        batch_size=batch_size,
+        grad_accum_steps=grad_accum_steps,
+    )
+    manifest = prepare_cloud_bundle(
+        train_config_path=train_config_path,
+        stage=stage,
+        output_dir=output_dir,
+        samples_per_task=samples_per_task,
+    )
+    peft_kwargs = build_peft_lora_kwargs(sft_cfg)
+
+    result: dict[str, Any] = {
+        "manifest": asdict(manifest),
+        "sft_config": asdict(sft_cfg),
+        "peft_lora_kwargs": peft_kwargs,
+        "dry_run": dry_run,
+        "resumed_from": manifest.resume_checkpoint,
+    }
+    if dry_run:
+        return result
+
+    samples = load_samples_jsonl(manifest.dataset_path)
+    packed = pack_bfd(samples, max_length=sft_cfg.max_length)
+    batches = collate_packed_batches(packed, batch_size=sft_cfg.batch_size)
+    if not batches:
+        raise ValueError("No SFT batches produced for training")
+
+    active_backend: SFTTrainBackend = (
+        backend
+        if backend is not None
+        else _TorchPeftSFTBackend(sft_cfg, resume_checkpoint=manifest.resume_checkpoint)
+    )
+
+    total_steps = max(1, sft_cfg.epochs * len(batches))
+    ckpt_root = Path(manifest.checkpoint_dir)
+    losses: list[float] = []
+    global_step = 0
+
+    for _epoch in range(sft_cfg.epochs):
+        for batch in batches:
+            lr = cosine_warmup_lr(
+                global_step,
+                total_steps,
+                sft_cfg.learning_rate,
+                sft_cfg.warmup_ratio,
+            )
+            loss_val = active_backend.train_step(batch, lr=lr, step_idx=global_step)
+            losses.append(loss_val)
+            global_step += 1
+            if sft_cfg.save_steps > 0 and global_step % sft_cfg.save_steps == 0:
+                active_backend.save_checkpoint(
+                    ckpt_root / f"checkpoint-{global_step}",
+                    global_step,
+                    {"stage": stage, "mean_loss": round(sum(losses) / len(losses), 6)},
+                )
+
+    final_ckpt = ckpt_root / f"checkpoint-{global_step}"
+    mean_loss = round(sum(losses) / len(losses), 6)
+    active_backend.save_checkpoint(
+        final_ckpt,
+        global_step,
+        {"stage": stage, "mean_loss": mean_loss},
+    )
+    active_backend.save_checkpoint(
+        Path(output_dir) / "adapter_final",
+        global_step,
+        {"stage": stage, "mean_loss": mean_loss},
+    )
+
+    result.update(
+        {
+            "steps_completed": global_step,
+            "mean_loss": mean_loss,
+            "final_checkpoint": str(final_ckpt),
+        }
+    )
+    return result
