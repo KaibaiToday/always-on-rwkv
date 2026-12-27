@@ -23,6 +23,7 @@
 - [x] `runtime/surprise.py`：滑动窗口（512）z-score 计算与写入门控
 - [x] `memory/log.py` & `recall.py`：JSONL 情景日志 + 纯 CPU BM25 检索 + 256 token 原文裁剪
 - [x] `memory/gate.py` & `memo.py` & `consolidate.py`：价值门控、行式键值解析、固化与软重置
+- [x] `memory/sleep.py` & `eval/scenarios.py`：离线睡眠重放与 20 场景全量评测套件
 - [x] `sim/`：离散事件仿真器（共用 `StreamAssembler` 与 `SurpriseGate`）
 - [x] `eval/`：mini-ReactiveBench Track A–D 评测与 checklist 判分器
 

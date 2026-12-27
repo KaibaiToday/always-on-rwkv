@@ -14,6 +14,7 @@ from always_on.app import build_runtime
 from always_on.core.assembler import StreamAssembler, Utf8ByteTokenizer
 from always_on.core.state import StateManager, StateVersion
 from always_on.eval.bench import ChecklistItem, ReactiveBench, TrackResult
+from always_on.eval.scenarios import run_full_bench
 from always_on.expression.outbox import Outbox
 from always_on.immunity.ladder import ImmunityLadder
 from always_on.immunity.monitor import ImmunityMonitor
@@ -84,7 +85,8 @@ def _make_bench_exec(
 
 def run_mini_bench(suite: str = "mini") -> list[TrackResult]:
     """Run mini-ReactiveBench Tracks A-D and return results."""
-    _ = suite
+    if suite == "full":
+        return run_full_bench()
     sim = Simulator()
     bench = ReactiveBench()
 

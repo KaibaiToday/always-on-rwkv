@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from always_on.core.state import StateManager, StateSnapshot
 from always_on.immunity.monitor import ImmunityLevel, ImmunityMetrics
-from always_on.runtime.worker import SamplingConfig
+
+if TYPE_CHECKING:
+    from always_on.runtime.worker import SamplingConfig
 
 
 @dataclass(frozen=True)
