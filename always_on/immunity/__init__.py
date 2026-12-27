@@ -2,6 +2,7 @@
 
 from always_on.immunity.ladder import ImmunityLadder, InterventionResult
 from always_on.immunity.monitor import ImmunityLevel, ImmunityMetrics, ImmunityMonitor
+from always_on.immunity.telemetry import TelemetryLogger, TelemetrySummary, summarize_telemetry
 
 __all__ = [
     "ImmunityLadder",
@@ -9,4 +10,7 @@ __all__ = [
     "ImmunityMetrics",
     "ImmunityMonitor",
     "InterventionResult",
+    "TelemetryLogger",
+    "TelemetrySummary",
+    "summarize_telemetry",
 ]
