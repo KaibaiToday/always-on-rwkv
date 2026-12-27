@@ -17,7 +17,7 @@
 - [x] `runtime/bus.py` & `perception/`：优先级队列、去抖合并、EnvAggregator
 - [x] `expression/outbox.py`：限流、相似度去重、800 字截断、幂等键、审计日志
 - [x] `immunity/monitor.py` & `ladder.py`：`rep4` / `novelty` / `think_leak` / `surprise_z` 与 L0–L4 阶梯
-- [ ] `runtime/executive.py`：主循环 + token 边界抢占打断 + `MockWorker` 端到端测试
+- [x] `runtime/executive.py`：主循环 + token 边界抢占打断 + `MockWorker` 端到端测试
 
 ## Phase 2：记忆层 L1/L2 与仿真/评测框架（本地，零 GPU）
 - [ ] `runtime/surprise.py`：滑动窗口（512）z-score 计算与写入门控
