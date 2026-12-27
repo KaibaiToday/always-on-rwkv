@@ -557,6 +557,7 @@ def run_lora_sft_training(
     grad_accum_steps: int = 4,
     tokenizer_kind: str = "rwkv",
     vocab_path: str | Path = "assets/tokenizer/rwkv_vocab_v20230424.json",
+    init_adapter_dir: str | Path | None = None,
     dry_run: bool = False,
     backend: SFTTrainBackend | None = None,
 ) -> dict[str, Any]:
@@ -588,13 +589,18 @@ def run_lora_sft_training(
     )
     peft_kwargs = build_peft_lora_kwargs(sft_cfg)
 
+    effective_resume = manifest.resume_checkpoint
+    if effective_resume is None and init_adapter_dir is not None and Path(init_adapter_dir).exists():
+        effective_resume = str(init_adapter_dir)
+
     result: dict[str, Any] = {
         "manifest": asdict(manifest),
         "sft_config": asdict(sft_cfg),
         "peft_lora_kwargs": peft_kwargs,
         "tokenizer": tokenizer_kind,
         "dry_run": dry_run,
-        "resumed_from": manifest.resume_checkpoint,
+        "init_adapter": str(init_adapter_dir) if init_adapter_dir else None,
+        "resumed_from": effective_resume,
     }
     if dry_run:
         return result
@@ -608,7 +614,7 @@ def run_lora_sft_training(
     active_backend: SFTTrainBackend = (
         backend
         if backend is not None
-        else _TorchPeftSFTBackend(sft_cfg, resume_checkpoint=manifest.resume_checkpoint)
+        else _TorchPeftSFTBackend(sft_cfg, resume_checkpoint=effective_resume)
     )
 
     total_steps = max(1, sft_cfg.epochs * len(batches))

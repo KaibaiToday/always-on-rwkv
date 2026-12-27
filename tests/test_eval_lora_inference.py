@@ -45,3 +45,40 @@ def test_eval_lora_inference_cli_dry_run(tmp_path: Path) -> None:
     assert data["protocol_valid"] is True
     assert data["forbidden_hits"] == []
     assert len(data["tool_outputs"]) == 1
+
+
+def test_eval_lora_inference_suite_dry_run(tmp_path: Path) -> None:
+    out_json = tmp_path / "eval_suite.json"
+    rc = eval_lora_inference.main(
+        [
+            "--config",
+            str(ROOT / "configs" / "train_lora_t4.yaml"),
+            "--vocab-path",
+            str(VOCAB),
+            "--suite",
+            "--dry-run",
+            "--json-out",
+            str(out_json),
+        ]
+    )
+    assert rc == 0
+    data = json.loads(out_json.read_text(encoding="utf-8"))
+    assert data["suite_size"] == 5
+    assert data["pass_rate"] == 1.0
+    assert data["tool_emit_rate"] == 1.0
+    assert data["forbidden_hit_count"] == 0
+    assert data["protocol_valid"] is True
+
+
+def test_synth_diversity_across_12_seeds() -> None:
+    from always_on.core.assembler import StreamAssembler, Utf8ByteTokenizer
+    from always_on.train.synth import synthesize_trajectory, validate_trajectory
+
+    asm = StreamAssembler(Utf8ByteTokenizer())
+    for task in ("T1", "T2", "T3", "T4", "T5"):
+        distinct_texts: set[str] = set()
+        for seed in range(12):
+            segs = synthesize_trajectory(task, asm, seed=seed)
+            assert validate_trajectory(segs) == []
+            distinct_texts.add("".join(s.text for s in segs))
+        assert len(distinct_texts) >= 5

@@ -129,6 +129,23 @@ def test_run_lora_sft_training_with_backend_and_resume(tmp_path: Path) -> None:
     assert res2["resumed_from"] is not None
     assert "checkpoint-" in str(res2["resumed_from"])
 
+    # Warm-start S2 from S1's adapter_final in a fresh output directory
+    out_s2 = tmp_path / "sft_s2"
+    backend3 = _FakeSFTBackend()
+    res3 = run_lora_sft_training(
+        train_config_path=ROOT / "configs" / "train_lora_a100.yaml",
+        stage="S2",
+        output_dir=out_s2,
+        samples_per_task=2,
+        batch_size=1,
+        grad_accum_steps=2,
+        init_adapter_dir=out_dir / "adapter_final",
+        dry_run=False,
+        backend=backend3,
+    )
+    assert res3["init_adapter"] == str(out_dir / "adapter_final")
+    assert res3["resumed_from"] == str(out_dir / "adapter_final")
+
 
 def test_parse_t4_fp16_config() -> None:
     cfg = load_train_config(ROOT / "configs" / "train_lora_t4.yaml")
