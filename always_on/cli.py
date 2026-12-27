@@ -14,6 +14,7 @@ from always_on.app import build_runtime
 from always_on.core.assembler import StreamAssembler, Utf8ByteTokenizer
 from always_on.core.state import StateManager, StateVersion
 from always_on.eval.bench import ChecklistItem, ReactiveBench, TrackResult
+from always_on.eval.report import render_markdown_report
 from always_on.eval.scenarios import run_full_bench
 from always_on.expression.outbox import Outbox
 from always_on.immunity.ladder import ImmunityLadder
@@ -147,6 +148,11 @@ def _cmd_bench(args: argparse.Namespace) -> int:
             json.dumps([asdict(r) for r in results], ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
+    if args.md_out:
+        md_path = Path(args.md_out)
+        md_path.parent.mkdir(parents=True, exist_ok=True)
+        md_path.write_text(render_markdown_report(results), encoding="utf-8")
+
     return 0 if all(r.passed for r in results) else 1
 
 
@@ -192,6 +198,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_bench = sub.add_parser("bench", help="Run mini-ReactiveBench evaluation")
     p_bench.add_argument("--suite", choices=["mini", "full"], default="mini")
     p_bench.add_argument("--json-out", default=None)
+    p_bench.add_argument("--md-out", default=None)
 
     p_run = sub.add_parser("run", help="Run a scripted or local session")
     p_run.add_argument("--config", default="configs/local_dev.yaml")
