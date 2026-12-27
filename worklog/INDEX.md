@@ -2,10 +2,10 @@
 
 > 每次新会话**只需读取本文件与 `AGENTS.md`**；历史会话与长清单按需查阅，不默认全量加载。
 
-* **当前阶段**：Slice G（Fuzz 加固与最终全量回归）
-* **当前焦点**：`tests/test_protocol_fuzz_invariants.py`（Slice G3）
-* **最近完成**：[2026-12-27-015-cloud-runner.md](sessions/2026-12-27-015-cloud-runner.md)（云端 A100 训练启动清单，65 passed）
-* **下一步**：执行随机字节/打断/标签损坏 Fuzz 压测与 `core/` 零运行时依赖 AST 校验
+* **当前阶段**：Slice G（交互会话控制器与工具链完善）
+* **当前焦点**：`runtime/session.py` + `cli.py chat`（Slice G4）
+* **最近完成**：[2026-12-27-016-fuzz-invariants.md](sessions/2026-12-27-016-fuzz-invariants.md)（Fuzz 与 AST 隔离校验，70 passed）
+* **下一步**：实现异步交互会话控制器 `InteractiveSession`（含 `/status`、`/memo`、`/recall`、`/sleep`、`/quit`）与 `cli.py chat`
 * **索引**：
   * 完整阶段清单：[ROADMAP.md](ROADMAP.md)
   * 架构决策与踩坑：[DECISIONS.md](DECISIONS.md)
