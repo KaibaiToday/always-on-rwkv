@@ -1,0 +1,43 @@
+# Python & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.venv/
+.ai00-venv/
+.ai00-cache/
+assets/scripts/.venv/
+
+# Large binaries, model weights, and local runtime assets
+ai00-server.exe
+*.safetensors
+*.st
+*.pth
+*.bin
+*.gguf
+*.lora
+*.state
+assets/ort/
+assets/www/
+assets/temp/
+assets/certs/
+assets/icon/
+assets/tokenizer/
+hf_cache/
+
+# Logs, runtime state, and temporary files
+*.log
+.ai00-server.*.log
+logs/
+states/
+.tmp_*
+discussion.pdf
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

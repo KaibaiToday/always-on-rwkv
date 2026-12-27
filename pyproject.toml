@@ -1,0 +1,50 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "always-on-rwkv"
+version = "0.1.0"
+description = "Always-On RWKV brain-like continuous-thinking agent runtime and eval framework"
+readme = "ARCHITECTURE.md"
+requires-python = ">=3.11"
+dependencies = [
+    "pyyaml>=6.0",
+    "rank-bm25>=0.2.2",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.24",
+    "ruff>=0.8",
+]
+ai00 = [
+    "httpx>=0.27",
+]
+torch-cpu = [
+    "torch>=2.4",
+    "transformers>=4.46",
+    "safetensors>=0.4",
+]
+cloud-gpu = [
+    "torch>=2.4",
+    "transformers>=4.46",
+    "safetensors>=0.4",
+    "peft>=0.13",
+    "trl>=0.12",
+    "accelerate>=1.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["always_on*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
