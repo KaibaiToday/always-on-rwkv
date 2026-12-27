@@ -17,6 +17,11 @@ from always_on.core.protocol import (
     ToolResultEvent,
     sanitize_text,
 )
+from always_on.core.replay import (
+    CounterfactualDiff,
+    load_stream_events,
+    run_counterfactual_fork,
+)
 from always_on.core.rwkv_tokenizer import RwkvWorldTokenizer
 from always_on.core.state import (
     StateManager,
@@ -28,6 +33,7 @@ from always_on.core.state import (
 __all__ = [
     "ALL_TAGS",
     "AssembledSegment",
+    "CounterfactualDiff",
     "DEFAULT_SYSTEM_PROMPT",
     "EnvEvent",
     "FORBIDDEN_IN_TOOL",
@@ -47,6 +53,8 @@ __all__ = [
     "Tokenizer",
     "ToolResultEvent",
     "Utf8ByteTokenizer",
+    "load_stream_events",
     "replay_from_log",
+    "run_counterfactual_fork",
     "sanitize_text",
 ]
