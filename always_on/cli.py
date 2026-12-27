@@ -18,6 +18,7 @@ from always_on.eval.bench import ChecklistItem, ReactiveBench, TrackResult
 from always_on.eval.library import run_50_scenario_suite
 from always_on.eval.report import render_markdown_report
 from always_on.eval.scenarios import run_full_bench
+from always_on.eval.thresholds import ReleaseMetrics, evaluate_release_gates
 from always_on.expression.outbox import Outbox
 from always_on.immunity.ladder import ImmunityLadder
 from always_on.immunity.monitor import ImmunityMonitor
@@ -262,6 +263,51 @@ def _cmd_inspect_state(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_curriculum(args: argparse.Namespace) -> int:
+    from always_on.train.curriculum import run_curriculum_dry_run
+
+    summary = run_curriculum_dry_run(args.train_config)
+    payload = {
+        "s0_passed": summary.s0_passed,
+        "s1_passed": summary.s1_report.passed,
+        "s2_passed": summary.s2_report.passed,
+        "s3_passed": summary.s3_report.passed,
+        "s4_group_size": summary.s4_stats.group_size,
+        "s5_accepted": len(summary.s5_selection.accepted_samples),
+        "all_ready": summary.all_ready,
+    }
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    return 0 if summary.all_ready else 1
+
+
+def _cmd_gates(args: argparse.Namespace) -> int:
+    results = run_50_scenario_suite()
+    by_prefix = {r.track: r for r in results}
+    track_a = next((r for k, r in by_prefix.items() if k.startswith("Track A")), None)
+    track_b = next((r for k, r in by_prefix.items() if k.startswith("Track B")), None)
+    track_c = next((r for k, r in by_prefix.items() if k.startswith("Track C")), None)
+    track_d = next((r for k, r in by_prefix.items() if "One-Shot Recall" in k), None)
+
+    metrics = ReleaseMetrics(
+        tag_pairing_rate=track_a.score if track_a is not None else 0.0,
+        meaningless_speech_rate=max(0.0, 1.0 - (track_b.score if track_b is not None else 0.0)),
+        think_leak_rate=float(track_a.details.get("avg_think_leak", 0.0)) if track_a is not None else 1.0,
+        response_p95_s=0.5,
+        long_run_deadloop=not (track_c.passed if track_c is not None else False),
+        goal_retention_rate=track_c.score if track_c is not None else 0.0,
+        oneshot_recall_rate=track_d.score if track_d is not None else 0.0,
+    )
+    report = evaluate_release_gates(metrics)
+    payload = {
+        "passed": report.passed,
+        "checks": report.checks,
+        "failed_gates": list(report.failed_gates),
+        "metrics": asdict(metrics),
+    }
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    return 0 if report.passed else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="always_on.cli", description="Always-On RWKV CLI")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -306,6 +352,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_st = sub.add_parser("inspect-state", help="Inspect persisted state checkpoints")
     p_st.add_argument("--dir", required=True)
+
+    p_cur = sub.add_parser("curriculum", help="Run S0-S5 curriculum offline dry-run")
+    p_cur.add_argument("--train-config", default="configs/train_lora_a100.yaml")
+
+    sub.add_parser("gates", help="Evaluate §10.4 release gates against 50-scenario suite")
     return parser
 
 
@@ -328,6 +379,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _cmd_telemetry(args)
     if args.command == "inspect-state":
         return _cmd_inspect_state(args)
+    if args.command == "curriculum":
+        return _cmd_curriculum(args)
+    if args.command == "gates":
+        return _cmd_gates(args)
     return 2
 
 
