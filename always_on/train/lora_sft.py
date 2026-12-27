@@ -34,6 +34,40 @@ class LoRASFTConfig:
     gradient_checkpointing: bool = True
 
 
+@dataclass(frozen=True)
+class GPUProfile:
+    """Recommended training config and batch geometry for a cloud GPU tier."""
+
+    name: str
+    config_path: str
+    batch_size: int
+    grad_accum_steps: int
+
+
+def select_gpu_profile(
+    gpu_name: str = "",
+    *,
+    vram_gb: float | None = None,
+    bf16_supported: bool = True,
+) -> GPUProfile:
+    """Select the optimal training profile across G4, A100, L4, and T4 GPUs."""
+    upper = gpu_name.upper()
+    if not bf16_supported or "T4" in upper:
+        return GPUProfile("T4", "configs/train_lora_t4.yaml", batch_size=1, grad_accum_steps=8)
+    if (
+        "RTX PRO 6000" in upper
+        or "BLACKWELL" in upper
+        or "G4" in upper
+        or (vram_gb is not None and vram_gb >= 85.0)
+    ):
+        return GPUProfile("G4", "configs/train_lora_g4.yaml", batch_size=4, grad_accum_steps=2)
+    if "A100" in upper or "H100" in upper or (vram_gb is not None and vram_gb >= 35.0):
+        return GPUProfile("A100", "configs/train_lora_a100.yaml", batch_size=2, grad_accum_steps=4)
+    if "L4" in upper or (vram_gb is not None and vram_gb >= 20.0):
+        return GPUProfile("L4", "configs/train_lora_l4.yaml", batch_size=1, grad_accum_steps=4)
+    return GPUProfile("T4", "configs/train_lora_t4.yaml", batch_size=1, grad_accum_steps=8)
+
+
 class SFTTrainBackend(Protocol):
     """Pluggable training backend so local tests run without CUDA/torch."""
 

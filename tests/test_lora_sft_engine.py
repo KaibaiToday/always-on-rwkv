@@ -8,12 +8,14 @@ from pathlib import Path
 from typing import Any
 
 from always_on.train.cloud_runner import load_train_config
+from always_on.train.grpo_raft_engine import parse_grpo_raft_config
 from always_on.train.lora_sft import (
     build_peft_lora_kwargs,
     compute_masked_causal_ce,
     cosine_warmup_lr,
     parse_lora_sft_config,
     run_lora_sft_training,
+    select_gpu_profile,
 )
 from always_on.train.sft_trainer import SFTBatch
 
@@ -119,3 +121,22 @@ def test_parse_t4_fp16_config() -> None:
     assert s1.lora_alpha == 32
     assert s1.gradient_checkpointing is True
     assert s1.max_length == 2048
+
+
+def test_all_four_gpu_profiles_and_configs() -> None:
+    p_t4 = select_gpu_profile("Tesla T4", vram_gb=15.0, bf16_supported=False)
+    p_l4 = select_gpu_profile("NVIDIA L4", vram_gb=22.5, bf16_supported=True)
+    p_a100 = select_gpu_profile("NVIDIA A100-SXM4-40GB", vram_gb=40.0, bf16_supported=True)
+    p_g4 = select_gpu_profile("NVIDIA RTX PRO 6000 Blackwell", vram_gb=96.0, bf16_supported=True)
+
+    assert (p_t4.name, p_t4.config_path) == ("T4", "configs/train_lora_t4.yaml")
+    assert (p_l4.name, p_l4.config_path) == ("L4", "configs/train_lora_l4.yaml")
+    assert (p_a100.name, p_a100.config_path) == ("A100", "configs/train_lora_a100.yaml")
+    assert (p_g4.name, p_g4.config_path) == ("G4", "configs/train_lora_g4.yaml")
+
+    for prof in (p_t4, p_l4, p_a100, p_g4):
+        cfg = load_train_config(ROOT / prof.config_path)
+        sft_cfg = parse_lora_sft_config(cfg, "S1", batch_size=prof.batch_size, grad_accum_steps=prof.grad_accum_steps)
+        s4_cfg = parse_grpo_raft_config(cfg)
+        assert sft_cfg.base_model == "RWKV/RWKV7-G1-1.5B"
+        assert s4_cfg.max_length >= 4096
