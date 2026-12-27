@@ -20,9 +20,9 @@
 - [x] `runtime/executive.py`：主循环 + token 边界抢占打断 + `MockWorker` 端到端测试
 
 ## Phase 2：记忆层 L1/L2 与仿真/评测框架（本地，零 GPU）
-- [ ] `runtime/surprise.py`：滑动窗口（512）z-score 计算与写入门控
-- [ ] `memory/log.py` & `recall.py`：JSONL 情景日志 + 纯 CPU BM25 检索 + 256 token 原文裁剪
-- [ ] `memory/gate.py` & `memo.py` & `consolidate.py`：价值门控、行式键值解析、固化与软重置
+- [x] `runtime/surprise.py`：滑动窗口（512）z-score 计算与写入门控
+- [x] `memory/log.py` & `recall.py`：JSONL 情景日志 + 纯 CPU BM25 检索 + 256 token 原文裁剪
+- [x] `memory/gate.py` & `memo.py` & `consolidate.py`：价值门控、行式键值解析、固化与软重置
 - [ ] `sim/`：离散事件仿真器（共用 `StreamAssembler` 与 `SurpriseGate`）
 - [ ] `eval/`：mini-ReactiveBench Track A–D 评测与 checklist 判分器
 

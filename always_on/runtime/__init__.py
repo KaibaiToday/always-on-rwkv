@@ -4,6 +4,7 @@ from always_on.runtime.bus import InputBus, ObsPriority, QueuedObservation
 from always_on.runtime.executive import Executive
 from always_on.runtime.parser import ParsedToolEvent, ParserState, StreamParser
 from always_on.runtime.sampling import ForbiddenPhraseMask
+from always_on.runtime.surprise import SurpriseGate, SurpriseResult
 from always_on.runtime.worker import (
     MockWorker,
     ModelWorker,
@@ -29,5 +30,7 @@ __all__ = [
     "StateSnapshot",
     "StepResult",
     "StreamParser",
+    "SurpriseGate",
+    "SurpriseResult",
     "WorkerCapabilities",
 ]
