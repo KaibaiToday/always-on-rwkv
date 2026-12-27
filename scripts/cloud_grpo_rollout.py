@@ -1,4 +1,4 @@
-"""Cloud A100 S4 GRPO verifiable-reward rollout scorer (supports --dry-run)."""
+"""Cloud A100 S4 GRPO + S5 RAFT rollout scorer and closed-loop runner."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 from typing import Sequence
 
+from always_on.train.grpo_raft_engine import run_grpo_raft_loop
 from always_on.train.rewards import RewardOutcome, compute_verifiable_reward
 
 
@@ -24,7 +25,12 @@ def run_reward_batch(outcomes: Sequence[RewardOutcome]) -> dict[str, object]:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Score GRPO rollout batch with verifiable rewards")
+    parser = argparse.ArgumentParser(description="Score GRPO rollout batch and run S4/S5 RAFT loop")
+    parser.add_argument("--config", default="configs/train_lora_a100.yaml")
+    parser.add_argument("--output-dir", default=None)
+    parser.add_argument("--rounds", type=int, default=2)
+    parser.add_argument("--raft-top-fraction", type=float, default=0.5)
+    parser.add_argument("--raft-min-reward", type=float, default=0.0)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--json-out", default=None)
     args = parser.parse_args(list(argv) if argv is not None else None)
@@ -36,6 +42,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     ]
     summary = run_reward_batch(sample_outcomes)
     summary["dry_run"] = args.dry_run
+
+    if args.output_dir is not None or not args.dry_run:
+        out_dir = args.output_dir if args.output_dir is not None else "logs/cloud_grpo_raft"
+        summary["grpo_raft"] = run_grpo_raft_loop(
+            train_config_path=args.config,
+            output_dir=out_dir,
+            rounds=args.rounds,
+            raft_top_fraction=args.raft_top_fraction,
+            raft_min_reward=args.raft_min_reward,
+            dry_run=args.dry_run,
+        )
+
     print(json.dumps(summary, ensure_ascii=False, indent=2))
 
     if args.json_out:
