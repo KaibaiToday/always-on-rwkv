@@ -11,6 +11,8 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Sequence
 
+from always_on.core.state import StateSnapshot
+
 
 @dataclass(frozen=True)
 class WorkerCapabilities:
@@ -49,17 +51,6 @@ class StepResult:
 
     token_id: int
     state: Any
-
-
-@dataclass
-class StateSnapshot:
-    """CPU-side snapshot of recurrent state with version metadata."""
-
-    payload: Any
-    step: int
-    weight_sha: str
-    adapter_sha: str = ""
-    tokenizer_sha: str = ""
 
 
 class ModelWorker(ABC):

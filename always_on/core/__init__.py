@@ -17,6 +17,12 @@ from always_on.core.protocol import (
     ToolResultEvent,
     sanitize_text,
 )
+from always_on.core.state import (
+    StateManager,
+    StateSnapshot,
+    StateVersion,
+    replay_from_log,
+)
 
 __all__ = [
     "ALL_TAGS",
@@ -32,9 +38,13 @@ __all__ = [
     "RecallEvent",
     "RecallItem",
     "SegmentKind",
+    "StateManager",
+    "StateSnapshot",
+    "StateVersion",
     "StreamAssembler",
     "Tokenizer",
     "ToolResultEvent",
     "Utf8ByteTokenizer",
+    "replay_from_log",
     "sanitize_text",
 ]

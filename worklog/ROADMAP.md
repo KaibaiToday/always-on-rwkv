@@ -12,8 +12,8 @@
 ## Phase 1：纯逻辑内核 + Mock 闭环（本地，零 GPU）
 - [x] `core/protocol.py`：10 个标签常量、属性渲染、禁止串定义
 - [x] `core/assembler.py`：唯一 `StreamAssembler`（支持 `<env>` / `<input>` / `<recall>` / `<tool_result>` 与 `content_span`）
-- [ ] `core/state.py`：快照数据结构、版本哈希绑定、环形缓冲（支持本地小容量）
-- [ ] `runtime/parser.py`：流式容错 Parser（`OUTSIDE / THINK / TOOL / MEMO`）
+- [x] `core/state.py`：快照数据结构、版本哈希绑定、环形缓冲（支持本地小容量）
+- [x] `runtime/parser.py`：流式容错 Parser（`OUTSIDE / THINK / TOOL / MEMO`）
 - [ ] `runtime/bus.py` & `perception/`：优先级队列、去抖合并、EnvAggregator
 - [ ] `expression/outbox.py`：限流、相似度去重、800 字截断、幂等键、审计日志
 - [ ] `immunity/monitor.py` & `ladder.py`：`rep4` / `novelty` / `think_leak` / `surprise_z` 与 L0–L4 阶梯
