@@ -24,6 +24,7 @@ from always_on.perception.adapters import EnvAggregator
 from always_on.runtime.bus import InputBus
 from always_on.runtime.executive import Executive
 from always_on.runtime.parser import StreamParser
+from always_on.runtime.session import InteractiveSession
 from always_on.runtime.surprise import SurpriseGate
 from always_on.runtime.worker import MockWorker
 from always_on.sim.simulator import Scenario, SimEvent, Simulator
@@ -175,6 +176,34 @@ def _cmd_run(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_chat(args: argparse.Namespace) -> int:
+    import asyncio
+
+    bundle = build_runtime(
+        args.config,
+        backend_override=args.backend,
+        scripted_text=args.script,
+        log_dir=args.log_dir,
+    )
+    session = InteractiveSession(bundle)
+    session.boot(goal=args.goal, now=0.0)
+
+    async def _run_inputs() -> None:
+        for text in args.inputs:
+            resp = session.submit_user_text(text)
+            if resp.is_command:
+                print(f"[{resp.command}] {resp.output}")
+                if resp.should_quit:
+                    break
+            else:
+                outs = await session.step_loop(max_steps=args.steps_per_input, dt_s=0.1)
+                for o in outs:
+                    print(f"[out] {o}")
+
+    asyncio.run(_run_inputs())
+    return 0
+
+
 def _cmd_inspect_log(args: argparse.Namespace) -> int:
     path = Path(args.path)
     if not path.exists():
@@ -211,6 +240,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_insp = sub.add_parser("inspect-log", help="Summarize a JSONL stream or audit log")
     p_insp.add_argument("--path", required=True)
+
+    p_chat = sub.add_parser("chat", help="Run scripted or interactive chat session")
+    p_chat.add_argument("--config", default="configs/local_dev.yaml")
+    p_chat.add_argument("--backend", default=None)
+    p_chat.add_argument("--goal", default="自然对话")
+    p_chat.add_argument("--script", default="先想想</think><tool>你好，我在。</tool>")
+    p_chat.add_argument("--steps-per-input", type=int, default=15)
+    p_chat.add_argument("--inputs", nargs="*", default=[])
+    p_chat.add_argument("--log-dir", default=None)
     return parser
 
 
@@ -223,6 +261,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _cmd_run(args)
     if args.command == "inspect-log":
         return _cmd_inspect_log(args)
+    if args.command == "chat":
+        return _cmd_chat(args)
     return 2
 
 
