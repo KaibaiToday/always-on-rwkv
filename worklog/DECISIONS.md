@@ -27,3 +27,10 @@
   * `S3`（`S1 192步 loss=0.587042` → `S2 92步 loss=0.746862` → `S3 27步 loss=0.873087`）：`pass_rate = 1.00`，`tool_emit_rate = 1.00`，`forbidden_hit_count = 0`，5 项真实生成均自然闭合 `</think><tool>...</tool>` 且无幻觉。
   * 5 层 `Executive` + `HFRwkv7Worker` L4 闭环（`eval_live_executive.py`）：`96` 步内成功投递 2 条回复（`passed = true`）。
 * **L4 `bf16` Chunk-Prefill vs Eager-Step Parity**（`eval_hf_parity.py`，38 token）：`max_logits_diff = 0.75`，`max_nll_diff = 0.169702`（属于 `bf16` 数值舍入差异量级）。
+
+## D006 · Magpie LLM 合成语料 L4 正式微调与长思考链评测（2026-12-28）
+* **语料**：使用 `ali/qwen4-max`（禁用 `hiyo-gpt/*`，`reasoning_effort="none"`）通过本地 Magpie `/v1` 接口合成 `216` 条 I1–I8 校验通过的 65k 词表轨迹（`131,310` tokens，`70,997` active loss tokens），存放于 `datasets/magpie_v1/`。
+* **关键发现**：Magpie 合成语料的内心思考链更长（~60–90 tokens），需将 `eval_lora_inference` 默认 `max_new_tokens` 提至 `192`、`eval_live_executive` `steps_per_turn` 提至 `140`，并使用 `--grad-accum-steps 1` 提高实际权重更新步数。
+* **实测结果**（`magpie_s3_polish`，`step=180`，`mean_loss=1.695557`）：
+  * 5 项评测套件（`magpie_s3_polish_eval.json`）：**`pass_rate = 1.0`**、**`tool_emit_rate = 1.0`**、`forbidden_hit_count = 0`、`protocol_valid = true`，且 5 项均展现出自然的思考推理与诚实拒答。
+  * 5 层 `Executive` + `HFRwkv7Worker`（`magpie_live_exec_v2.json`）：`280` 步内成功投递 3 条回复（`passed = true`）。
