@@ -25,6 +25,7 @@ from always_on.immunity.telemetry import summarize_telemetry
 from always_on.memory import Consolidator, EpisodicLog, MemoStore, RecallEngine, ValueGate
 from always_on.perception.adapters import EnvAggregator
 from always_on.runtime.bus import InputBus
+from always_on.runtime.checkpoint_inspector import format_checkpoints_json, inspect_checkpoint_dir
 from always_on.runtime.executive import Executive
 from always_on.runtime.parser import StreamParser
 from always_on.runtime.session import InteractiveSession
@@ -255,6 +256,12 @@ def _cmd_telemetry(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_inspect_state(args: argparse.Namespace) -> int:
+    infos = inspect_checkpoint_dir(args.dir)
+    print(format_checkpoints_json(infos))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="always_on.cli", description="Always-On RWKV CLI")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -296,6 +303,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_tel = sub.add_parser("telemetry", help="Summarize immunity telemetry JSONL")
     p_tel.add_argument("--path", required=True)
+
+    p_st = sub.add_parser("inspect-state", help="Inspect persisted state checkpoints")
+    p_st.add_argument("--dir", required=True)
     return parser
 
 
@@ -316,6 +326,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _cmd_corpus(args)
     if args.command == "telemetry":
         return _cmd_telemetry(args)
+    if args.command == "inspect-state":
+        return _cmd_inspect_state(args)
     return 2
 
 
