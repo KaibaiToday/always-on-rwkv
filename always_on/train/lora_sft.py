@@ -116,16 +116,37 @@ def parse_lora_sft_config(
     )
 
 
-def build_peft_lora_kwargs(sft_cfg: LoRASFTConfig) -> dict[str, Any]:
+def build_peft_lora_kwargs(
+    sft_cfg: LoRASFTConfig,
+    *,
+    target_modules_override: Sequence[str] | None = None,
+) -> dict[str, Any]:
     """Build keyword arguments compatible with `peft.LoraConfig(...)`."""
+    modules = list(target_modules_override) if target_modules_override is not None else list(sft_cfg.target_modules)
     return {
         "r": sft_cfg.lora_r,
         "lora_alpha": sft_cfg.lora_alpha,
         "lora_dropout": sft_cfg.lora_dropout,
-        "target_modules": list(sft_cfg.target_modules),
+        "target_modules": modules,
         "bias": "none",
         "task_type": "CAUSAL_LM",
     }
+
+
+def resolve_lora_target_modules(
+    module_names: Sequence[str],
+    configured: Sequence[str],
+) -> list[str]:
+    """Resolve configured LoRA target names against model leaf module names (supports BlinkDL & FLA)."""
+    leaves = {name.split(".")[-1] for name in module_names}
+    matched = [m for m in configured if m in leaves]
+    if matched:
+        return matched
+    fla_candidates = ("r_proj", "k_proj", "v_proj", "o_proj")
+    fla_matched = [m for m in fla_candidates if m in leaves]
+    if fla_matched:
+        return fla_matched
+    return list(configured)
 
 
 def cosine_warmup_lr(
@@ -200,6 +221,11 @@ class _TorchPeftSFTBackend:
         dtype = torch.bfloat16 if sft_cfg.dtype == "bf16" else torch.float16
         device = "cuda" if torch.cuda.is_available() else "cpu"
 
+        try:
+            import fla  # type: ignore[import-not-found]  # noqa: F401
+        except ImportError:
+            pass
+
         base_model = AutoModelForCausalLM.from_pretrained(
             sft_cfg.base_model,
             torch_dtype=dtype,
@@ -214,7 +240,11 @@ class _TorchPeftSFTBackend:
         if resume_checkpoint:
             self._model = PeftModel.from_pretrained(base_model, resume_checkpoint, is_trainable=True)
         else:
-            lora_cfg = LoraConfig(**build_peft_lora_kwargs(sft_cfg))
+            resolved_targets = resolve_lora_target_modules(
+                [name for name, _ in base_model.named_modules()],
+                sft_cfg.target_modules,
+            )
+            lora_cfg = LoraConfig(**build_peft_lora_kwargs(sft_cfg, target_modules_override=resolved_targets))
             self._model = get_peft_model(base_model, lora_cfg)
 
         self._model.to(device)

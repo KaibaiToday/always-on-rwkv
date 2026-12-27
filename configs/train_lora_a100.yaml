@@ -1,6 +1,6 @@
 # Cloud A100 40GB S1-S4 Training Config (ARCHITECTURE.md §10.3 & §11.3)
 model:
-  base_id: RWKV/RWKV7-G1-1.5B
+  base_id: fla-hub/rwkv7-1.5B-world
   dtype: bf16
   state_dtype: fp32
 

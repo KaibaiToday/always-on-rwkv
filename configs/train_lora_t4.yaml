@@ -1,6 +1,6 @@
 # Cloud T4 16GB S1-S4 Training Config (fp16 + smaller LoRA/seq_len for Turing GPUs)
 model:
-  base_id: RWKV/RWKV7-G1-1.5B
+  base_id: fla-hub/rwkv7-1.5B-world
   dtype: fp16
   state_dtype: fp32
 

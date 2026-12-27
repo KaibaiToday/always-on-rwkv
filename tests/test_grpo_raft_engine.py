@@ -32,7 +32,7 @@ class _SpyGRPOBackend(SyntheticGRPORolloutBackend):
 def test_parse_grpo_raft_config() -> None:
     cfg = load_train_config(ROOT / "configs" / "train_lora_a100.yaml")
     s4_cfg = parse_grpo_raft_config(cfg, rounds=3, raft_top_fraction=0.6)
-    assert s4_cfg.base_model == "RWKV/RWKV7-G1-1.5B"
+    assert s4_cfg.base_model == "fla-hub/rwkv7-1.5B-world"
     assert s4_cfg.max_length == 16384
     assert s4_cfg.kl_coef == 0.02
     assert s4_cfg.rollout_batch == 32

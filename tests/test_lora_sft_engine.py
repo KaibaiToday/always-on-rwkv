@@ -14,6 +14,7 @@ from always_on.train.lora_sft import (
     compute_masked_causal_ce,
     cosine_warmup_lr,
     parse_lora_sft_config,
+    resolve_lora_target_modules,
     run_lora_sft_training,
     select_gpu_profile,
 )
@@ -138,5 +139,22 @@ def test_all_four_gpu_profiles_and_configs() -> None:
         cfg = load_train_config(ROOT / prof.config_path)
         sft_cfg = parse_lora_sft_config(cfg, "S1", batch_size=prof.batch_size, grad_accum_steps=prof.grad_accum_steps)
         s4_cfg = parse_grpo_raft_config(cfg)
-        assert sft_cfg.base_model == "RWKV/RWKV7-G1-1.5B"
+        assert sft_cfg.base_model == "fla-hub/rwkv7-1.5B-world"
         assert s4_cfg.max_length >= 4096
+
+
+def test_resolve_lora_target_modules_fla_and_blinkdl() -> None:
+    fla_names = ["model.layers.0.attn.r_proj", "model.layers.0.attn.k_proj", "model.layers.0.attn.v_proj", "model.layers.0.attn.o_proj"]
+    assert resolve_lora_target_modules(fla_names, ("receptance", "key", "value", "output")) == [
+        "r_proj",
+        "k_proj",
+        "v_proj",
+        "o_proj",
+    ]
+    blink_names = ["rwkv.blocks.0.attention.receptance", "rwkv.blocks.0.attention.key", "rwkv.blocks.0.attention.value", "rwkv.blocks.0.attention.output"]
+    assert resolve_lora_target_modules(blink_names, ("receptance", "key", "value", "output")) == [
+        "receptance",
+        "key",
+        "value",
+        "output",
+    ]
