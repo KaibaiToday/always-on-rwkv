@@ -228,7 +228,7 @@ def run_lora_inference_eval(
     vocab_path: str | Path,
     goal: str = "自然对话与及时提醒",
     user_prompt: str = "今天下午三点提醒我开会",
-    max_new_tokens: int = 96,
+    max_new_tokens: int = 192,
     dry_run: bool = False,
     base_only: bool = False,
     suite: bool = False,
@@ -301,7 +301,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--vocab-path", default="assets/tokenizer/rwkv_vocab_v20230424.json")
     parser.add_argument("--goal", default="自然对话与及时提醒")
     parser.add_argument("--prompt", default="今天下午三点提醒我开会")
-    parser.add_argument("--max-new-tokens", type=int, default=96)
+    parser.add_argument("--max-new-tokens", type=int, default=192)
     parser.add_argument("--base-only", action="store_true")
     parser.add_argument("--suite", action="store_true")
     parser.add_argument("--dry-run", action="store_true")

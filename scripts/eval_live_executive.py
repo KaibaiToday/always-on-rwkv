@@ -36,7 +36,7 @@ def run_live_executive_eval(
     adapter_dir: str | Path | None,
     vocab_path: str | Path,
     log_dir: str | Path,
-    steps_per_turn: int = 48,
+    steps_per_turn: int = 140,
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Run a 2-turn Always-On Executive closed loop with HFRwkv7Worker (or MockWorker --dry-run)."""
@@ -162,7 +162,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--adapter-dir", default=None)
     parser.add_argument("--vocab-path", default="assets/tokenizer/rwkv_vocab_v20230424.json")
     parser.add_argument("--log-dir", default="logs/live_exec_eval")
-    parser.add_argument("--steps-per-turn", type=int, default=48)
+    parser.add_argument("--steps-per-turn", type=int, default=140)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--json-out", default=None)
     args = parser.parse_args(list(argv) if argv is not None else None)
