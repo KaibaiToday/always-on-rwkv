@@ -1,0 +1,28 @@
+{
+  "base_url": "http://127.0.0.1:3425/v1",
+  "primary_model": "ali/qwen4-max",
+  "fallback_model": "qoder-cn/dfmodel",
+  "models_used": {
+    "ali/qwen4-max": 27
+  },
+  "counts": {
+    "T1": 64,
+    "T2": 32,
+    "T3": 40,
+    "T4": 32,
+    "T5": 48
+  },
+  "splits": {
+    "s1_train": 64,
+    "s2_train": 120,
+    "s3_train": 216
+  },
+  "rejected_validation": 0,
+  "dedup_dropped": 0,
+  "batch_errors": [
+    "Expecting ',' delimiter: line 10 column 35 (char 650)",
+    "Expecting ',' delimiter: line 7 column 92 (char 337)"
+  ],
+  "total_tokens_s3": 131310,
+  "active_loss_tokens_s3": 70997
+}

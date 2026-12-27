@@ -12,7 +12,12 @@ from typing import Any, Protocol, Sequence
 
 from always_on.core.assembler import Tokenizer, Utf8ByteTokenizer
 from always_on.core.rwkv_tokenizer import RwkvWorldTokenizer
-from always_on.train.cloud_runner import load_train_config, prepare_cloud_bundle
+from always_on.train.cloud_runner import (
+    CloudRunManifest,
+    find_latest_checkpoint,
+    load_train_config,
+    prepare_cloud_bundle,
+)
 from always_on.train.dataset import load_samples_jsonl, pack_bfd
 from always_on.train.sft_trainer import SFTBatch, collate_packed_batches
 
@@ -563,6 +568,7 @@ def run_lora_sft_training(
     epochs_override: int | None = None,
     pack_max_length_override: int | None = None,
     lr_override: float | None = None,
+    dataset_path: str | Path | None = None,
     dry_run: bool = False,
     backend: SFTTrainBackend | None = None,
 ) -> dict[str, Any]:
@@ -576,24 +582,44 @@ def run_lora_sft_training(
         epochs_override=epochs_override,
         lr_override=lr_override,
     )
-    tok: Tokenizer
-    if tokenizer_kind == "rwkv":
-        v_path = Path(vocab_path)
-        if not v_path.exists():
-            raise FileNotFoundError(f"RWKV vocab file not found: {v_path}")
-        tok = RwkvWorldTokenizer(v_path)
-    elif tokenizer_kind == "utf8":
-        tok = Utf8ByteTokenizer()
+    if dataset_path is not None:
+        ext_ds = Path(dataset_path)
+        if not ext_ds.exists():
+            raise FileNotFoundError(f"External dataset not found: {ext_ds}")
+        samples = load_samples_jsonl(ext_ds)
+        ckpt_dir = Path(output_dir) / "checkpoints" / stage.lower()
+        ckpt_dir.mkdir(parents=True, exist_ok=True)
+        manifest = CloudRunManifest(
+            stage=stage,
+            base_model=sft_cfg.base_model,
+            packing=str(cfg.get("training", {}).get("packing", "bfd")),
+            wrapped_packing=bool(cfg.get("training", {}).get("wrapped_packing", False)),
+            max_length=sft_cfg.max_length,
+            sample_count=len(samples),
+            packed_count=len(pack_bfd(samples, max_length=sft_cfg.max_length)),
+            dataset_path=str(ext_ds),
+            checkpoint_dir=str(ckpt_dir),
+            resume_checkpoint=find_latest_checkpoint(ckpt_dir),
+        )
     else:
-        raise ValueError(f"Unsupported tokenizer_kind: {tokenizer_kind!r}")
+        tok: Tokenizer
+        if tokenizer_kind == "rwkv":
+            v_path = Path(vocab_path)
+            if not v_path.exists():
+                raise FileNotFoundError(f"RWKV vocab file not found: {v_path}")
+            tok = RwkvWorldTokenizer(v_path)
+        elif tokenizer_kind == "utf8":
+            tok = Utf8ByteTokenizer()
+        else:
+            raise ValueError(f"Unsupported tokenizer_kind: {tokenizer_kind!r}")
 
-    manifest = prepare_cloud_bundle(
-        train_config_path=train_config_path,
-        stage=stage,
-        output_dir=output_dir,
-        samples_per_task=samples_per_task,
-        tokenizer=tok,
-    )
+        manifest = prepare_cloud_bundle(
+            train_config_path=train_config_path,
+            stage=stage,
+            output_dir=output_dir,
+            samples_per_task=samples_per_task,
+            tokenizer=tok,
+        )
     peft_kwargs = build_peft_lora_kwargs(sft_cfg)
 
     effective_resume = manifest.resume_checkpoint

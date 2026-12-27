@@ -23,6 +23,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--epochs", type=int, default=None)
     parser.add_argument("--pack-max-length", type=int, default=None)
     parser.add_argument("--lr", type=float, default=None)
+    parser.add_argument("--dataset-path", default=None)
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(list(argv) if argv is not None else None)
 
@@ -39,6 +40,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         epochs_override=args.epochs,
         pack_max_length_override=args.pack_max_length,
         lr_override=args.lr,
+        dataset_path=args.dataset_path,
         dry_run=args.dry_run,
     )
     print(json.dumps(summary, ensure_ascii=False, indent=2))
