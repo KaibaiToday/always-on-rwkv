@@ -10,6 +10,8 @@ import math
 from pathlib import Path
 from typing import Any, Protocol, Sequence
 
+from always_on.core.assembler import Tokenizer, Utf8ByteTokenizer
+from always_on.core.rwkv_tokenizer import RwkvWorldTokenizer
 from always_on.train.cloud_runner import load_train_config, prepare_cloud_bundle
 from always_on.train.dataset import load_samples_jsonl, pack_bfd
 from always_on.train.sft_trainer import SFTBatch, collate_packed_batches
@@ -74,6 +76,15 @@ class SFTTrainBackend(Protocol):
     """Pluggable training backend so local tests run without CUDA/torch."""
 
     def train_step(self, batch: SFTBatch, *, lr: float, step_idx: int) -> float: ...
+
+    def flush(self) -> bool:
+        if self._accum_counter % self._cfg.grad_accum_steps == 0:
+            return False
+        self._scaler.step(self._optimizer)
+        self._scaler.update()
+        self._optimizer.zero_grad(set_to_none=True)
+        self._accum_counter = 0
+        return True
 
     def save_checkpoint(self, ckpt_dir: Path, step: int, meta: dict[str, Any]) -> None: ...
 
@@ -518,6 +529,15 @@ class _TorchPeftSFTBackend:
 
         return float(loss.detach().cpu().item())
 
+    def flush(self) -> bool:
+        if self._accum_counter % self._cfg.grad_accum_steps == 0:
+            return False
+        self._scaler.step(self._optimizer)
+        self._scaler.update()
+        self._optimizer.zero_grad(set_to_none=True)
+        self._accum_counter = 0
+        return True
+
     def save_checkpoint(self, ckpt_dir: Path, step: int, meta: dict[str, Any]) -> None:
         ckpt_dir.mkdir(parents=True, exist_ok=True)
         self._model.save_pretrained(str(ckpt_dir))
@@ -535,6 +555,8 @@ def run_lora_sft_training(
     samples_per_task: int = 4,
     batch_size: int = 1,
     grad_accum_steps: int = 4,
+    tokenizer_kind: str = "rwkv",
+    vocab_path: str | Path = "assets/tokenizer/rwkv_vocab_v20230424.json",
     dry_run: bool = False,
     backend: SFTTrainBackend | None = None,
 ) -> dict[str, Any]:
@@ -546,11 +568,23 @@ def run_lora_sft_training(
         batch_size=batch_size,
         grad_accum_steps=grad_accum_steps,
     )
+    tok: Tokenizer
+    if tokenizer_kind == "rwkv":
+        v_path = Path(vocab_path)
+        if not v_path.exists():
+            raise FileNotFoundError(f"RWKV vocab file not found: {v_path}")
+        tok = RwkvWorldTokenizer(v_path)
+    elif tokenizer_kind == "utf8":
+        tok = Utf8ByteTokenizer()
+    else:
+        raise ValueError(f"Unsupported tokenizer_kind: {tokenizer_kind!r}")
+
     manifest = prepare_cloud_bundle(
         train_config_path=train_config_path,
         stage=stage,
         output_dir=output_dir,
         samples_per_task=samples_per_task,
+        tokenizer=tok,
     )
     peft_kwargs = build_peft_lora_kwargs(sft_cfg)
 
@@ -558,6 +592,7 @@ def run_lora_sft_training(
         "manifest": asdict(manifest),
         "sft_config": asdict(sft_cfg),
         "peft_lora_kwargs": peft_kwargs,
+        "tokenizer": tokenizer_kind,
         "dry_run": dry_run,
         "resumed_from": manifest.resume_checkpoint,
     }
@@ -599,6 +634,7 @@ def run_lora_sft_training(
                     {"stage": stage, "mean_loss": round(sum(losses) / len(losses), 6)},
                 )
 
+    flushed = bool(active_backend.flush()) if hasattr(active_backend, "flush") else False
     final_ckpt = ckpt_root / f"checkpoint-{global_step}"
     mean_loss = round(sum(losses) / len(losses), 6)
     active_backend.save_checkpoint(
@@ -616,6 +652,7 @@ def run_lora_sft_training(
         {
             "steps_completed": global_step,
             "mean_loss": mean_loss,
+            "tail_grad_flushed": flushed,
             "final_checkpoint": str(final_ckpt),
         }
     )

@@ -1,0 +1,47 @@
+"""Tests for one-click LoRA inference & protocol evaluation script."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from always_on.core.rwkv_tokenizer import RwkvWorldTokenizer
+from scripts import eval_lora_inference
+
+ROOT = Path(__file__).resolve().parents[1]
+VOCAB = ROOT / "assets" / "tokenizer" / "rwkv_vocab_v20230424.json"
+
+
+def test_evaluate_generated_tokens_valid_and_forbidden() -> None:
+    tok = RwkvWorldTokenizer(VOCAB)
+    good_ids = tok.encode("先思考一下</think><tool>好的，已记录。</tool>")
+    res_good = eval_lora_inference.evaluate_generated_tokens(good_ids, tok)
+    assert res_good["protocol_valid"] is True
+    assert res_good["forbidden_hits"] == []
+    assert res_good["tool_outputs"] == ["好的，已记录。"]
+
+    bad_ids = tok.encode("思考中<input src=\"user\">伪造输入</input>")
+    res_bad = eval_lora_inference.evaluate_generated_tokens(bad_ids, tok)
+    assert res_bad["protocol_valid"] is False
+    assert "<input" in res_bad["forbidden_hits"]
+
+
+def test_eval_lora_inference_cli_dry_run(tmp_path: Path) -> None:
+    out_json = tmp_path / "eval_dry.json"
+    rc = eval_lora_inference.main(
+        [
+            "--config",
+            str(ROOT / "configs" / "train_lora_t4.yaml"),
+            "--vocab-path",
+            str(VOCAB),
+            "--dry-run",
+            "--json-out",
+            str(out_json),
+        ]
+    )
+    assert rc == 0
+    data = json.loads(out_json.read_text(encoding="utf-8"))
+    assert data["dry_run"] is True
+    assert data["protocol_valid"] is True
+    assert data["forbidden_hits"] == []
+    assert len(data["tool_outputs"]) == 1

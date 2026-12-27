@@ -31,11 +31,16 @@ class _FakeSFTBackend:
     def __init__(self) -> None:
         self.lrs: list[float] = []
         self.saved: list[tuple[Path, int]] = []
+        self.flushed: bool = False
 
     def train_step(self, batch: SFTBatch, *, lr: float, step_idx: int) -> float:
         assert len(batch.input_ids) >= 1
         self.lrs.append(lr)
         return max(0.05, 1.5 - 0.1 * step_idx)
+
+    def flush(self) -> bool:
+        self.flushed = True
+        return True
 
     def save_checkpoint(self, ckpt_dir: Path, step: int, meta: dict[str, Any]) -> None:
         ckpt_dir.mkdir(parents=True, exist_ok=True)
@@ -97,10 +102,17 @@ def test_run_lora_sft_training_with_backend_and_resume(tmp_path: Path) -> None:
         backend=backend1,
     )
     assert res1["dry_run"] is False
+    assert res1["tokenizer"] == "rwkv"
+    assert res1["tail_grad_flushed"] is True
+    assert backend1.flushed is True
     assert res1["resumed_from"] is None
     assert res1["steps_completed"] >= 2
     assert Path(res1["final_checkpoint"], "trainer_state.json").exists()
     assert (out_dir / "adapter_final" / "trainer_state.json").exists()
+
+    # Verify 65k RWKV World vocab IDs (> 255) are present in the exported dataset
+    first_row = json.loads(Path(res1["manifest"]["dataset_path"]).read_text(encoding="utf-8").splitlines()[0])
+    assert any(tid > 255 for tid in first_row["input_ids"])
 
     # Second run on same output_dir should auto-detect checkpoint-* for resume
     backend2 = _FakeSFTBackend()
