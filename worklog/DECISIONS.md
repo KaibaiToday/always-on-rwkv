@@ -19,3 +19,11 @@
   * `RecallEngine`（1,000 条情景日志 BM25）：`76.023 ms/query`。
   * `Executive` + `MockWorker` + `StateManager(ring_size=8)`：`4,883.7 steps/s`，`tracemalloc` 峰值仅 `38.43 MB`。
 * **结论**：编排器与记忆层在本机 CPU/RAM 上开销极低，完全不会成为 1.5B 推理瓶颈。
+
+## D005 · 云端 Colab L4 实跑：T4 兼容回退、S0→S3 提升与 bf16 Parity 实测（2026-12-28）
+* **T4 vs L4 内核差异**：Tesla T4（SM 7.5，64 KB 共享内存）无法编译 FLA `chunk_dplr_bwd_kernel_intra_func`（需 96 KB），`lora_sft.py` 在 `SM < 8` 时自动安装纯 PyTorch 可微回退；L4/A100/G4（`SM >= 8`）走原生高速 Triton `chunk_rwkv7`。
+* **S0 → S3（311 优化器步）实测提升**（`fla-hub/rwkv7-1.5B-world` + 65k 词表 + `ForbiddenPhraseLogitsFilter`）：
+  * `S0` 基座：`pass_rate = 0.40`，`tool_emit_rate = 0.40`，`forbidden_hit_count = 0`。
+  * `S3`（`S1 192步 loss=0.587042` → `S2 92步 loss=0.746862` → `S3 27步 loss=0.873087`）：`pass_rate = 1.00`，`tool_emit_rate = 1.00`，`forbidden_hit_count = 0`，5 项真实生成均自然闭合 `</think><tool>...</tool>` 且无幻觉。
+  * 5 层 `Executive` + `HFRwkv7Worker` L4 闭环（`eval_live_executive.py`）：`96` 步内成功投递 2 条回复（`passed = true`）。
+* **L4 `bf16` Chunk-Prefill vs Eager-Step Parity**（`eval_hf_parity.py`，38 token）：`max_logits_diff = 0.75`，`max_nll_diff = 0.169702`（属于 `bf16` 数值舍入差异量级）。
