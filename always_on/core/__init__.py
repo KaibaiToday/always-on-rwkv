@@ -17,6 +17,7 @@ from always_on.core.protocol import (
     ToolResultEvent,
     sanitize_text,
 )
+from always_on.core.rwkv_tokenizer import RwkvWorldTokenizer
 from always_on.core.state import (
     StateManager,
     StateSnapshot,
@@ -37,6 +38,7 @@ __all__ = [
     "ORCHESTRATOR_TAGS",
     "RecallEvent",
     "RecallItem",
+    "RwkvWorldTokenizer",
     "SegmentKind",
     "StateManager",
     "StateSnapshot",

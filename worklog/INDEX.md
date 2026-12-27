@@ -2,10 +2,10 @@
 
 > 每次新会话**只需读取本文件与 `AGENTS.md`**；历史会话与长清单按需查阅，不默认全量加载。
 
-* **当前阶段**：Phase 3（本地真实模型联调）
-* **当前焦点**：`Ai00HttpWorker` 对接本机 `ai00-server.exe`（Vulkan/DX12）
-* **最近完成**：[2026-12-27-007-sim-and-eval.md](sessions/2026-12-27-007-sim-and-eval.md)（Phase 2 闭合，45 passed）
-* **下一步**：实现 `Ai00HttpWorker`（遵循 `ModelWorker` 契约并声明降级能力）并与本机 `ai00-server.exe` 联调
+* **当前阶段**：Phase 4 离线准备（数据合成、训练管线与强化评测）
+* **当前焦点**：`train/synth.py` + `train/dataset.py`（Slice D）
+* **最近完成**：[2026-12-27-010-hf-worker-parity.md](sessions/2026-12-27-010-hf-worker-parity.md)（Phase 3 适配器与 CLI 完成，53 passed）
+* **下一步**：实现 T1–T5 离线轨迹合成、I1–I8 校验器与 BFD packing 数据集
 * **索引**：
   * 完整阶段清单：[ROADMAP.md](ROADMAP.md)
   * 架构决策与踩坑：[DECISIONS.md](DECISIONS.md)

@@ -27,8 +27,9 @@
 - [x] `eval/`：mini-ReactiveBench Track A–D 评测与 checklist 判分器
 
 ## Phase 3：本地真实模型联调（本地折中）
-- [ ] `Ai00HttpWorker`：对接本机 `ai00-server.exe`（Vulkan/DX12）做交互原型联调
-- [ ] 补齐 HF `RWKV7-1.5B` 配置文件，实现 `CpuTorchWorker` 跑短序列（<500 tok）NLL / parity / 快照单测
+- [x] `core/rwkv_tokenizer.py` & `Ai00HttpWorker`：真实 RWKV World 分词器与 `ai00-server` 适配器
+- [x] `app.py` & `cli.py`：配置驱动运行时工厂与 CLI（`bench` / `run` / `inspect-log`）
+- [x] `runtime/hf_worker.py`：`HFRwkv7Worker`、`ForbiddenPhraseLogitsFilter` 与 parity 校验工具
 
 ## Phase 4：云端 GPU 接力（Colab / 单卡 GPU）
 - [ ] `CudaTorchWorker`：全功能运行，完成 S0 零训练 1h→24h 基线
