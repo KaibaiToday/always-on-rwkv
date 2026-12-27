@@ -21,6 +21,7 @@ from always_on.memory.memo import MemoStore
 from always_on.memory.recall import RecallEngine
 from always_on.perception.adapters import EnvAggregator, TextAdapter
 from always_on.runtime.ai00_worker import Ai00HttpWorker
+from always_on.runtime.budget import BudgetController
 from always_on.runtime.bus import InputBus
 from always_on.runtime.executive import Executive
 from always_on.runtime.parser import StreamParser
@@ -180,6 +181,7 @@ def build_runtime(
         consolidator=consolidator,
         stream_log_path=(log_root / "stream.jsonl") if log_root is not None else None,
         telemetry_logger=TelemetryLogger(log_root / "telemetry.jsonl") if log_root is not None else None,
+        budget_controller=BudgetController(),
     )
     return RuntimeBundle(
         executive=executive,

@@ -64,6 +64,7 @@ class Executive:
         consolidator: Any | None = None,
         stream_log_path: str | Path | None = None,
         telemetry_logger: Any | None = None,
+        budget_controller: Any | None = None,
     ) -> None:
         self.worker = worker
         self.assembler = assembler
@@ -91,6 +92,7 @@ class Executive:
         self.consolidator = consolidator
         self.stream_log_path = Path(stream_log_path) if stream_log_path is not None else None
         self.telemetry_logger = telemetry_logger
+        self.budget_controller = budget_controller
 
         self.state: Any = worker.initial_state()
         self.goal: str = ""
@@ -99,6 +101,7 @@ class Executive:
         self.last_snapshot_ts: float = 0.0
         self.last_consolidation_ts: float = 0.0
         self._last_telemetry_ts: float = 0.0
+        self._current_ts: float = 0.0
         self._memo_due_notified: bool = False
         self.consolidation_count: int = 0
         self.injected_obs_count: int = 0
@@ -122,6 +125,8 @@ class Executive:
         res = self.worker.prefill(self.state, token_ids, content_span=content_span)
         self.state = res.state
         self._token_log.append(list(token_ids))
+        if self.budget_controller is not None:
+            self.budget_controller.record_injected(len(token_ids), self._current_ts)
         return res.nll_mean
 
     def boot(
@@ -132,6 +137,7 @@ class Executive:
         now: float = 0.0,
     ) -> None:
         """Prefill preamble (+ latest memo if available), initial <env>, and open <think>."""
+        self._current_ts = now
         self.goal = goal
         self.system_prompt = system_prompt
         self.state = self.worker.initial_state()
@@ -160,9 +166,12 @@ class Executive:
 
     def current_think_hz(self, now: float) -> float:
         idle = now - self.env_agg.last_input_ts
-        if idle >= self.idle_threshold_s:
-            return self.think_hz_idle
-        return self.think_hz
+        base_hz = self.think_hz_idle if idle >= self.idle_threshold_s else self.think_hz
+        if self.budget_controller is not None:
+            b_status = self.budget_controller.status(now)
+            if b_status.gen_budget_low:
+                return min(base_hz, b_status.recommended_think_hz)
+        return base_hz
 
     def _inject_env(self, now: float, *, note: str | None = None, budget: str | None = None) -> None:
         coalesced = self.bus.drain_coalesced_changes()
@@ -309,6 +318,7 @@ class Executive:
         if not self.booted:
             raise RuntimeError("Executive.boot() must be called before tick_once()")
 
+        self._current_ts = now
         preempted = False
         aborted = False
         delivered: list[str] = []
@@ -344,6 +354,11 @@ class Executive:
         self._token_log.append([step_res.token_id])
         self.parser.push(step_res.token_id)
         self.env_agg.on_tokens_generated(1)
+        if self.budget_controller is not None:
+            self.budget_controller.record_generated(1, now)
+            b_status = self.budget_controller.status(now)
+            if b_status.gen_budget_low:
+                self.env_agg.set_budget("low")
 
         seg_len = self.parser.segment_token_count() if self.parser.in_think() else 0
         tool_len = self.parser.segment_token_count() if self.parser.in_atomic_segment() else 0
