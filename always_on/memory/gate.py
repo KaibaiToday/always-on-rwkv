@@ -76,10 +76,6 @@ class ValueGate:
         )
         self._recent_inputs.append(text)
 
-        if is_pref:
-            # Facts & explicit preferences go to memory layer (<memo>), never weight pool
-            return GateDecision(event="preference", should_log_candidate=False, route_to_memo=True)
-
         if is_corr:
             self._log_candidate(
                 {
@@ -90,6 +86,10 @@ class ValueGate:
                 }
             )
             return GateDecision(event="correction", should_log_candidate=True, route_to_memo=False)
+
+        if is_pref:
+            # Facts & explicit preferences go to memory layer (<memo>), never weight pool
+            return GateDecision(event="preference", should_log_candidate=False, route_to_memo=True)
 
         if is_repeat:
             self._log_candidate(
