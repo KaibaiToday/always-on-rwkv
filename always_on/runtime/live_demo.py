@@ -37,6 +37,8 @@ _ATTR_IDLE_RE = re.compile(r'\bidle="([^"]*)"')
 
 def _extract_cumulative_thoughts(stream: str, max_chars: int = 8000) -> str:
     """Build a chronological thought stream across `<env>` and `<input>` time slices."""
+    if "</|system|>" in stream:
+        stream = stream.split("</|system|>", 1)[1]
     parts: list[str] = []
     for m in _THOUGHT_EVENT_RE.finditer(stream):
         env_attrs, input_body, think_body = m.groups()
@@ -76,6 +78,7 @@ class AlwaysOnLiveRuntime:
         temperature: float = 0.7,
         top_p: float = 0.8,
         max_tool_tokens: int = 256,
+        enable_recall: bool = False,
     ) -> None:
         self.worker = worker
         self.tokenizer = tokenizer
@@ -86,6 +89,7 @@ class AlwaysOnLiveRuntime:
         self.env_period_s = float(env_period_s)
         self.snapshot_period_s = float(snapshot_period_s)
         self.step_sleep_s = float(step_sleep_s)
+        self.enable_recall = bool(enable_recall)
 
         self._lock = threading.RLock()
         self._stop_event = threading.Event()
@@ -153,7 +157,7 @@ class AlwaysOnLiveRuntime:
             max_tool_tokens=max_tool_tokens,
             surprise_gate=self.surprise_gate,
             memory_log=self.episodic_log,
-            recall_engine=self.recall_engine,
+            recall_engine=self.recall_engine if self.enable_recall else None,
             value_gate=self.value_gate,
         )
 
@@ -277,7 +281,7 @@ class AlwaysOnLiveRuntime:
             return
         with self._lock:
             now = time.time()
-            self.text_adapter.push_text(clean, now, final=True, needs_recall=True)
+            self.text_adapter.push_text(clean, now, final=True, needs_recall=self.enable_recall)
             self.chat_history.append({"role": "user", "content": clean})
             self._log("INPUT", f"入队 <input> 等待抢占 | text={clean[:40]!r}")
 
@@ -337,10 +341,12 @@ class AlwaysOnLiveRuntime:
             stream = self.raw_stream_text()
             think_text = _extract_cumulative_thoughts(stream)
 
-            recall_text = "（尚未触发 <recall> 检索）"
-            if "<recall " in stream:
-                tail = stream.split("<recall ")[-1]
-                recall_text = "<recall " + tail.split("</recall>")[0].strip()
+            recall_text = "（<recall> 检索已禁用）"
+            if self.enable_recall:
+                recall_text = "（尚未触发 <recall> 检索）"
+                if "<recall " in stream:
+                    tail = stream.split("<recall ")[-1]
+                    recall_text = "<recall " + tail.split("</recall>")[0].strip()
 
             avg_dt = (sum(self._step_dts) / len(self._step_dts)) if self._step_dts else 0.0
             tok_s = round(1.0 / avg_dt, 1) if avg_dt > 0 else 0.0

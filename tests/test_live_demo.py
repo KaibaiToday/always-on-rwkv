@@ -63,6 +63,9 @@ def test_always_on_live_runtime_autonomous_ticks_and_preemption(tmp_path: Path) 
     assert any(m["role"] == "user" and m["content"] == "测试抢占" for m in snap["chat_history"])
     assert any(m["role"] == "assistant" and "已记住" in m["content"] for m in snap["chat_history"])
     assert "<input " in snap["raw_stream"]
+    assert "<recall " not in snap["raw_stream"]
+    assert snap["recall_text"] == "（<recall> 检索已禁用）"
+    assert "<|system|>" not in snap["think_text"]
     assert "自发思考中" in snap["think_text"]
     assert "收到抢占" in snap["think_text"]
     assert "[input]" in snap["think_text"]

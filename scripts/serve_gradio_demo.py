@@ -33,6 +33,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--mode", choices=["always-on", "turn-based"], default="always-on")
     parser.add_argument("--env-period", type=float, default=15.0)
     parser.add_argument("--snapshot-period", type=float, default=10.0)
+    parser.add_argument("--enable-recall", action="store_true")
     parser.add_argument("--base-only", action="store_true")
     parser.add_argument("--share", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
@@ -53,6 +54,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     goal=args.goal,
                     env_period_s=args.env_period,
                     snapshot_period_s=args.snapshot_period,
+                    enable_recall=args.enable_recall,
                 )
                 rt.boot()
                 for _ in range(4):
@@ -98,6 +100,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             goal=args.goal,
             env_period_s=args.env_period,
             snapshot_period_s=args.snapshot_period,
+            enable_recall=args.enable_recall,
         )
         rt.boot()
         rt.start()
