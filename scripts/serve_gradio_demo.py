@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import asdict
+import inspect
 import json
 from pathlib import Path
 import tempfile
@@ -65,7 +66,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         with gr.Row():
             with gr.Column(scale=3):
-                chatbot = gr.Chatbot(label="对话流 (<tool> 对外输出)", height=460)
+                chatbot_kwargs: dict[str, object] = {"label": "对话流 (<tool> 对外输出)", "height": 460}
+                if "type" in inspect.signature(gr.Chatbot.__init__).parameters:
+                    chatbot_kwargs["type"] = "messages"
+                chatbot = gr.Chatbot(**chatbot_kwargs)
                 msg = gr.Textbox(
                     label="输入消息",
                     placeholder="例如：今天下午三点提醒我开会 / 明天上海会下雨吗？",

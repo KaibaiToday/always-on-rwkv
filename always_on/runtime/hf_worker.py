@@ -44,24 +44,49 @@ class ForbiddenPhraseLogitsFilter:
     ) -> None:
         self._mask = forbidden_mask if forbidden_mask is not None else ForbiddenPhraseMask()
         self._vocab_size = vocab_size
-        # Pre-cache token strings for fast filtering
+        # Pre-cache token strings and precompute O(1) fast-path & first-char index
         self._token_strs: list[str] = [vocab_decode_fn(tid) for tid in range(vocab_size)]
+        self._always_blocked_normal: list[int] = []
+        self._always_blocked_in_tool: list[int] = []
+        self._by_first_char: dict[str, list[tuple[int, str]]] = {}
 
-    def blocked_token_ids(self, recent_text: str, *, in_tool: bool = False) -> list[int]:
-        """Return all token IDs that would complete a forbidden phrase."""
-        blocked_suffixes = self._mask.blocked_prefixes(recent_text, in_tool=in_tool)
-        # Also block any single token that itself contains a full forbidden phrase
-        active_phrases = self._mask._active_phrases(in_tool)
-        if not blocked_suffixes and not any("<" in s for s in active_phrases):
-            return []
+        suffix_first_chars: set[str] = set()
+        for phrase in self._mask._active_phrases(in_tool=True):
+            for i in range(1, len(phrase)):
+                suffix_first_chars.add(phrase[i])
 
-        bad_ids: list[int] = []
         for tid, tok_str in enumerate(self._token_strs):
             if not tok_str:
                 continue
-            if not self._mask.is_token_allowed(recent_text, tok_str, in_tool=in_tool):
-                bad_ids.append(tid)
-        return bad_ids
+            if not self._mask.is_token_allowed("", tok_str, in_tool=False):
+                self._always_blocked_normal.append(tid)
+            if not self._mask.is_token_allowed("", tok_str, in_tool=True):
+                self._always_blocked_in_tool.append(tid)
+            if tok_str[0] in suffix_first_chars:
+                self._by_first_char.setdefault(tok_str[0], []).append((tid, tok_str))
+
+    def blocked_token_ids(self, recent_text: str, *, in_tool: bool = False) -> list[int]:
+        """Return all token IDs that would complete a forbidden phrase (O(1) fast path)."""
+        blocked_suffixes = self._mask.blocked_prefixes(recent_text, in_tool=in_tool)
+        base = self._always_blocked_in_tool if in_tool else self._always_blocked_normal
+        if not blocked_suffixes:
+            return list(base)
+
+        bad_set = set(base)
+        checked_chars: set[str] = set()
+        for sfx in blocked_suffixes:
+            if not sfx:
+                continue
+            ch = sfx[0]
+            if ch in checked_chars:
+                continue
+            checked_chars.add(ch)
+            for tid, tok_str in self._by_first_char.get(ch, ()):
+                if tid not in bad_set and not self._mask.is_token_allowed(
+                    recent_text, tok_str, in_tool=in_tool
+                ):
+                    bad_set.add(tid)
+        return sorted(bad_set)
 
     def apply_numpy(
         self,

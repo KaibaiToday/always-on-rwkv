@@ -58,3 +58,21 @@ def test_content_span_nll_and_parity_report() -> None:
     logits_eager_bad = logits_chunk + 0.1
     rep_bad = check_prefill_eager_parity(logits_chunk, logits_eager_bad, tokens, tol=1e-2)
     assert rep_bad.passed is False
+
+
+def test_forbidden_phrase_logits_filter_65k_fast_path_and_exactness() -> None:
+    import time
+
+    vocab = [f"tok_{i}" for i in range(65500)] + ["<env", "<", "e", "nv", "v", "in", "put", "tool", "<tool"]
+    flt = ForbiddenPhraseLogitsFilter(vocab_decode_fn=lambda tid: vocab[tid], vocab_size=len(vocab))
+
+    t0 = time.perf_counter()
+    for _ in range(200):
+        res = flt.blocked_token_ids("普通中文输出", in_tool=False)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    assert elapsed_ms < 50.0  # 200 calls across 65k vocab must stay well under 50ms
+    assert vocab.index("<env") in res
+
+    res_en = flt.blocked_token_ids("<e", in_tool=False)
+    assert vocab.index("nv") in res_en
+    assert vocab.index("e") not in res_en
