@@ -302,7 +302,12 @@ def _launch_always_on_ui(
 
             with gr.Column(scale=2):
                 goal_box = gr.Textbox(label="<|goal|> 当前长期目标", value=args.goal, lines=2)
-                think_box = gr.Textbox(label="<think> 当前思考片段", lines=6, interactive=False)
+                think_box = gr.Textbox(
+                    label="<think> 累积思维流 (Thought Stream)",
+                    lines=8,
+                    max_lines=18,
+                    interactive=False,
+                )
                 recall_box = gr.Textbox(label="<recall> 最近召回命中", lines=4, interactive=False)
                 memory_md = gr.Markdown(label="L1 情景记忆库", value=rt.memory_markdown())
                 status_box = gr.Textbox(label="常驻状态与免疫遥测", lines=2, interactive=False)

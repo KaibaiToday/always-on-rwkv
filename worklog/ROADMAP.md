@@ -42,3 +42,4 @@
 - [ ] `CudaTorchWorker`：云端 GPU 全功能运行，完成 S0 零训练 1h→24h 基线
 - [ ] T1–T5 数据流水线 + S1/S2 LoRA SFT + S4 GRPO + S5 RAFT 云端实跑
 - [ ] O4 决策点评估（记忆层 ≥ 85% 则止步 L1/L2，否则推进 O5 夜间 LoRA 巩固）
+- [ ] 时间感因果对齐（`<env>` t/dt/idle）与 `<env>`/`<input>` 严格区分专项语料合成（含 System Prompt 语义显式化）+ 云端增量微调

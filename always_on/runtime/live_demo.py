@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import deque
 from datetime import datetime
 from pathlib import Path
+import re
 import threading
 import time
 from typing import Any
@@ -24,6 +25,38 @@ from always_on.runtime.executive import Executive
 from always_on.runtime.parser import StreamParser
 from always_on.runtime.surprise import SurpriseGate
 from always_on.runtime.worker import ModelWorker, SamplingConfig
+
+
+_THOUGHT_EVENT_RE = re.compile(
+    r'<env\b([^>]*)/>|<input\b[^>]*>(.*?)</input>|<think>(.*?)(?:</think>|$)',
+    re.DOTALL,
+)
+_ATTR_T_RE = re.compile(r'\bt="([^"]*)"')
+_ATTR_IDLE_RE = re.compile(r'\bidle="([^"]*)"')
+
+
+def _extract_cumulative_thoughts(stream: str, max_chars: int = 8000) -> str:
+    """Build a chronological thought stream across `<env>` and `<input>` time slices."""
+    parts: list[str] = []
+    for m in _THOUGHT_EVENT_RE.finditer(stream):
+        env_attrs, input_body, think_body = m.groups()
+        if env_attrs is not None:
+            t_m = _ATTR_T_RE.search(env_attrs)
+            idle_m = _ATTR_IDLE_RE.search(env_attrs)
+            t_s = t_m.group(1) if t_m else ""
+            idle_s = f" idle={idle_m.group(1)}" if idle_m else ""
+            parts.append(f"── [env {t_s}{idle_s}] ──")
+        elif input_body is not None:
+            clean_in = " ".join(input_body.strip().split())
+            if len(clean_in) > 60:
+                clean_in = clean_in[:57] + "..."
+            parts.append(f"── [input] {clean_in} ──")
+        elif think_body is not None:
+            clean_th = think_body.strip()
+            if clean_th:
+                parts.append(clean_th)
+    joined = "\n".join(parts)
+    return joined[-max_chars:] if len(joined) > max_chars else joined
 
 
 class AlwaysOnLiveRuntime:
@@ -302,9 +335,7 @@ class AlwaysOnLiveRuntime:
         """Return a thread-safe snapshot of all Gradio UI panels."""
         with self._lock:
             stream = self.raw_stream_text()
-            think_text = ""
-            if "<think>" in stream:
-                think_text = stream.split("<think>")[-1].split("</think>")[0].strip()
+            think_text = _extract_cumulative_thoughts(stream)
 
             recall_text = "（尚未触发 <recall> 检索）"
             if "<recall " in stream:
