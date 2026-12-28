@@ -4,7 +4,7 @@
 
 * **当前阶段**：Phase 4（云端 GPU 接力与真·常驻在线运行台）
 * **当前焦点**：已将 Gradio 调试页升级为真·常驻连续 RWKV 状态（`AlwaysOnLiveRuntime`）+ `<think>` 累积思维流，并在 Colab L4 实跑验证
-* **最近完成**：[2026-12-28-060-gradio-online-demo.md](sessions/2026-12-28-060-gradio-online-demo.md)（`live_demo.py` + `serve_gradio_demo.py` + 138 passed）
+* **最近完成**：[2026-12-28-061-always-on-live-demo.md](sessions/2026-12-28-061-always-on-live-demo.md)（真·常驻连续状态台、累积思维流、D007 默认禁用 `<recall>`，138 passed）
 * **下一步**：在云端合成时间感因果对齐（`<env>` t/dt/idle）与 `<env>`/`<input>` 严格区分专项语料，跑正式 S1+S4 GRPO 微调与 O4 门禁评估
 * **索引**：
   * 完整阶段清单：[ROADMAP.md](ROADMAP.md)

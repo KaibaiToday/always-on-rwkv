@@ -34,3 +34,10 @@
 * **实测结果**（`magpie_s3_polish`，`step=180`，`mean_loss=1.695557`）：
   * 5 项评测套件（`magpie_s3_polish_eval.json`）：**`pass_rate = 1.0`**、**`tool_emit_rate = 1.0`**、`forbidden_hit_count = 0`、`protocol_valid = true`，且 5 项均展现出自然的思考推理与诚实拒答。
   * 5 层 `Executive` + `HFRwkv7Worker`（`magpie_live_exec_v2.json`）：`280` 步内成功投递 3 条回复（`passed = true`）。
+
+## D007 · 轻量 LoRA 阶段暂缓启用外挂 `<recall>`，先专注连续状态与时间感对齐（2026-12-28）
+* **现象**：在 Colab L4 真·常驻连续状态台（`AlwaysOnLiveRuntime`）实测中，仅经小样本 LoRA 微调的模型未能建立条件化读取 `<recall>` 的能力——注入 `<recall>` 时易被历史条目带偏，即使禁用 `<recall>` 仍会惯性脑补`"命中：..."`等幻觉片段。
+* **决策**：
+  1. 在线常驻 Demo（`always_on/runtime/live_demo.py` / `scripts/serve_gradio_demo.py`）默认禁用 `<recall>` 检索（保留 `--enable-recall` 开关供后续实验）。
+  2. “外挂海马体”方案留待全参数或大规模端到端训练阶段再重评估与启用。
+  3. 下一阶段优先合成 `<env>` 时间感因果对齐（`t` / `dt` / `idle`）与 `<env>` / `<input>` 严格区分专项语料并做云端增量微调（已列入 `ROADMAP.md`）。
