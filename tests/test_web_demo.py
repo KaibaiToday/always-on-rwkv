@@ -34,6 +34,10 @@ def test_always_on_demo_engine_two_turns_with_recall(tmp_path: Path) -> None:
     assert r2.tool_reply == "你今天下午三点要开会。"
     assert r2.episode_count == 2
 
+    logs = engine.logs_text()
+    for tag in ("[BOOT]", "[INPUT]", "[RECALL]", "[PROMPT]", "[GENERATE]", "[PARSER]", "[MEMORY]"):
+        assert tag in logs
+
 
 def test_serve_gradio_demo_cli_dry_run() -> None:
     rc = serve_gradio_demo.main(["--vocab-path", str(VOCAB), "--dry-run"])

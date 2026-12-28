@@ -64,12 +64,25 @@ class AlwaysOnDemoEngine:
         self.recall_engine = RecallEngine(self.episodic_log, k=3, max_per_hour=1000)
         self.history: list[tuple[str, str]] = []
         self._event_seq = 0
+        self._logs: list[str] = []
+        self._log("BOOT", f"初始化引擎 | goal={self.goal!r} | 已有情景记忆={len(self.episodic_log.all_entries())}")
+
+    def _log(self, stage: str, message: str) -> None:
+        ts = datetime.now().strftime("%H:%M:%S")
+        self._logs.append(f"[{ts}] [{stage}] {message}")
+        if len(self._logs) > 200:
+            self._logs = self._logs[-200:]
+
+    def logs_text(self, max_lines: int = 80) -> str:
+        """Return recent structured engine logs for UI display."""
+        return "\n".join(self._logs[-max_lines:])
 
     def reset(self, goal: str | None = None) -> None:
         """Clear conversation turns (optionally updating `<|goal|>`)."""
         self.history.clear()
         if goal is not None and goal.strip():
             self.goal = goal.strip()
+        self._log("RESET", f"已清空多轮上下文（保留情景记忆） | goal={self.goal!r}")
 
     def memory_markdown(self) -> str:
         """Render recent episodic memory entries as concise Markdown."""
@@ -128,11 +141,17 @@ class AlwaysOnDemoEngine:
         now_ts = time.time()
         hits = self.recall_engine.retrieve(user_text, now=now_ts)
         recalled_strs = tuple(f"[#{h.entry_id} {h.timestamp}] {h.text}" for h in hits)
+        self._log("INPUT", f"收到输入 len={len(user_text)} chars | text={user_text[:40]!r}")
+        hit_ids = [f"#{h.entry_id}" for h in hits]
+        self._log("RECALL", f"BM25 检索完成: hits={len(hits)} {hit_ids if hit_ids else ''}".strip())
 
         prompt_ids = self._build_prompt_ids(user_text, hits)
+        self._log("PROMPT", f"组装完成: prompt_tokens={len(prompt_ids)} | history_turns={len(self.history)}")
         t0 = time.perf_counter()
         gen_ids = self.generate_fn(prompt_ids, max_new_tokens, temperature, top_p)
         latency_s = round(time.perf_counter() - t0, 3)
+        tok_s = round(len(gen_ids) / max(latency_s, 1e-3), 1)
+        self._log("GENERATE", f"生成完成: tokens={len(gen_ids)} | latency={latency_s:.2f}s | speed={tok_s} tok/s")
 
         decoded = self.tokenizer.decode(list(gen_ids))
         forbidden_hits = tuple(s for s in FORBIDDEN_PHRASES if s in decoded)
@@ -151,8 +170,11 @@ class AlwaysOnDemoEngine:
         else:
             tool_reply = decoded.replace("</think>", "").strip() or "（模型未输出有效回复）"
 
+        i3_flag = "PASS" if not forbidden_hits else f"BLOCKED({list(forbidden_hits)})"
+        self._log("PARSER", f"think_chars={len(think_text)} | tool_events={len(tool_events)} | I3={i3_flag}")
+
         # Log user turn to L1 EpisodicLog for subsequent recall
-        self.episodic_log.append(
+        entry = self.episodic_log.append(
             timestamp=datetime.now().strftime("%H:%M:%S"),
             kind="input",
             speaker="user",
@@ -161,6 +183,8 @@ class AlwaysOnDemoEngine:
             z_score=2.5,
             importance=2.5,
         )
+        ep_total = len(self.episodic_log.all_entries())
+        self._log("MEMORY", f"写入情景日志 #{entry.entry_id} | 累计={ep_total} 条")
         self.history.append((user_text, tool_reply))
         if len(self.history) > 6:
             self.history = self.history[-6:]

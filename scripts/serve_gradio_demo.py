@@ -89,6 +89,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                 memory_md = gr.Markdown(label="L1 情景记忆库", value=engine.memory_markdown())
                 status_box = gr.Textbox(label="运行遥测与 I3 校验", lines=2, interactive=False)
 
+        with gr.Row():
+            engine_log_box = gr.Textbox(
+                label="引擎工作日志 (Engine Working Log)",
+                value=engine.logs_text(),
+                lines=10,
+                max_lines=20,
+                interactive=False,
+            )
+
         def _on_submit(
             user_text: str,
             chat_history: list[dict[str, str]] | None,
@@ -98,7 +107,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         ):
             history = list(chat_history or [])
             if not user_text.strip():
-                return history, "", "", "", engine.memory_markdown(), "请输入消息。"
+                return history, "", "", "", engine.memory_markdown(), "请输入消息。", engine.logs_text()
 
             res = engine.respond(
                 user_text.strip(),
@@ -115,16 +124,16 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"耗时 {res.latency_s:.2f}s | 生成 {res.generated_tokens} tokens | "
                 f"I3={i3_ok} | 情景记忆总数={res.episode_count}"
             )
-            return history, "", res.think_text, recall_str, engine.memory_markdown(), status_str
+            return history, "", res.think_text, recall_str, engine.memory_markdown(), status_str, engine.logs_text()
 
         def _on_clear(goal_text: str):
             engine.reset(goal=goal_text)
-            return [], "", "", engine.memory_markdown(), "已重置多轮上下文，情景记忆已保留。"
+            return [], "", "", engine.memory_markdown(), "已重置多轮上下文，情景记忆已保留。", engine.logs_text()
 
-        outputs = [chatbot, msg, think_box, recall_box, memory_md, status_box]
+        outputs = [chatbot, msg, think_box, recall_box, memory_md, status_box, engine_log_box]
         send_btn.click(_on_submit, [msg, chatbot, goal_box, temp_slider, max_tok_slider], outputs)
         msg.submit(_on_submit, [msg, chatbot, goal_box, temp_slider, max_tok_slider], outputs)
-        clear_btn.click(_on_clear, [goal_box], [chatbot, think_box, recall_box, memory_md, status_box])
+        clear_btn.click(_on_clear, [goal_box], [chatbot, think_box, recall_box, memory_md, status_box, engine_log_box])
 
     demo.launch(server_name=args.host, server_port=args.port, share=args.share)
     return 0
