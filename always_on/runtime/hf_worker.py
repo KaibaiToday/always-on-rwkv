@@ -165,6 +165,26 @@ def check_prefill_eager_parity(
     )
 
 
+def _move_kv_cache(obj: Any, device: str, dtype: Any | None = None) -> Any:
+    """Recursively move tensor(s) inside HF/FLA KV caches to `device` (and optional `dtype`)."""
+    if obj is None:
+        return None
+    if hasattr(obj, "detach") and hasattr(obj, "to"):
+        t = obj.detach()
+        return t.to(device=device, dtype=dtype) if dtype is not None else t.to(device=device)
+    if hasattr(obj, "states"):
+        cloned = copy.copy(obj)
+        cloned.states = [_move_kv_cache(s, device, dtype=dtype) for s in obj.states]
+        return cloned
+    if isinstance(obj, tuple):
+        return tuple(_move_kv_cache(x, device, dtype=dtype) for x in obj)
+    if isinstance(obj, list):
+        return [_move_kv_cache(x, device, dtype=dtype) for x in obj]
+    if hasattr(obj, "to"):
+        return copy.deepcopy(obj).to(device)
+    return copy.deepcopy(obj)
+
+
 @dataclass
 class _HFState:
     past_key_values: Any = None
@@ -196,9 +216,11 @@ class HFRwkv7Worker(ModelWorker):
         self.adapter_sha = adapter_sha
         self.tokenizer_sha = tokenizer_sha
 
-        vocab_size = int(getattr(getattr(model, "config", None), "vocab_size", 65536))
+        model_vocab = int(getattr(getattr(model, "config", None), "vocab_size", 65536))
+        tok_vocab = int(getattr(tokenizer, "vocab_size", model_vocab))
+        vocab_size = min(model_vocab, tok_vocab)
         self.logits_filter = ForbiddenPhraseLogitsFilter(
-            vocab_decode_fn=lambda tid: self.tokenizer.decode([tid]),
+            vocab_decode_fn=lambda tid: self.tokenizer.decode([tid]) if tid < tok_vocab else "",
             vocab_size=vocab_size,
         )
 
@@ -226,7 +248,7 @@ class HFRwkv7Worker(ModelWorker):
 
         torch = self.torch
         inp = torch.tensor([list(token_ids)], dtype=torch.long, device=self.device)
-        with torch.no_grad():
+        with torch.inference_mode():
             out = self.model(input_ids=inp, past_key_values=state.past_key_values, use_cache=True)
         logits_np = out.logits[0].detach().float().cpu().numpy()
         mean_nll, per_tok = compute_content_span_nll(logits_np, token_ids, content_span=content_span)
@@ -234,12 +256,13 @@ class HFRwkv7Worker(ModelWorker):
         added_text = self.tokenizer.decode(list(token_ids))
         new_recent = (state.recent_text + added_text)[-64:]
         new_hist = [*(state.recent_tokens or []), *token_ids][-256:]
+        in_tool = "<tool>" in new_recent and "</tool>" not in new_recent.split("<tool>")[-1]
         new_state = _HFState(
             past_key_values=out.past_key_values,
             last_logits=logits_np[-1],
             recent_text=new_recent,
             recent_tokens=new_hist,
-            in_tool=state.in_tool,
+            in_tool=in_tool,
             step=state.step + len(token_ids),
         )
         return PrefillResult(state=new_state, nll_mean=mean_nll, nll_per_token=per_tok)
@@ -265,52 +288,58 @@ class HFRwkv7Worker(ModelWorker):
                 else:
                     logits[tid] *= sampling.repetition_penalty
 
-        # Temperature + top_p sampling
+        # Temperature + top_p sampling in float64 with safe fallback
         temp = max(1e-5, sampling.temperature)
-        scaled = logits / temp
-        scaled -= np.max(scaled)
-        probs = np.exp(scaled)
-        probs /= np.sum(probs)
+        scaled = logits.astype(np.float64) / temp
+        finite_mask = np.isfinite(scaled)
+        if not np.any(finite_mask):
+            next_id = int(np.argmax(state.last_logits))
+        else:
+            scaled = np.where(finite_mask, scaled, -np.inf)
+            scaled -= np.max(scaled[finite_mask])
+            probs = np.exp(scaled)
+            probs = np.where(np.isfinite(probs), probs, 0.0)
+            total = float(np.sum(probs))
+            if total <= 0.0 or not np.isfinite(total):
+                next_id = int(np.argmax(logits))
+            else:
+                probs /= total
+                if 0.0 < sampling.top_p < 1.0:
+                    sorted_idx = np.argsort(probs)[::-1]
+                    cum = np.cumsum(probs[sorted_idx])
+                    cutoff = int(np.searchsorted(cum, sampling.top_p, side="right")) + 1
+                    keep = sorted_idx[:cutoff]
+                    filtered = np.zeros_like(probs)
+                    filtered[keep] = probs[keep]
+                    f_sum = float(np.sum(filtered))
+                    if f_sum > 0.0 and np.isfinite(f_sum):
+                        probs = filtered / f_sum
+                probs /= float(np.sum(probs))
+                next_id = int(np.random.choice(len(probs), p=probs))
 
-        if 0.0 < sampling.top_p < 1.0:
-            sorted_idx = np.argsort(probs)[::-1]
-            cum = np.cumsum(probs[sorted_idx])
-            cutoff = int(np.searchsorted(cum, sampling.top_p, side="right")) + 1
-            keep = sorted_idx[:cutoff]
-            filtered = np.zeros_like(probs)
-            filtered[keep] = probs[keep]
-            probs = filtered / np.sum(filtered)
-
-        next_id = int(np.random.choice(len(probs), p=probs))
         torch = self.torch
         inp = torch.tensor([[next_id]], dtype=torch.long, device=self.device)
-        with torch.no_grad():
+        with torch.inference_mode():
             out = self.model(input_ids=inp, past_key_values=state.past_key_values, use_cache=True)
         next_logits = out.logits[0, -1].detach().float().cpu().numpy()
 
         tok_text = self.tokenizer.decode([next_id])
         new_recent = (state.recent_text + tok_text)[-64:]
         new_hist = [*(state.recent_tokens or []), next_id][-256:]
+        in_tool = "<tool>" in new_recent and "</tool>" not in new_recent.split("<tool>")[-1]
         new_state = _HFState(
             past_key_values=out.past_key_values,
             last_logits=next_logits,
             recent_text=new_recent,
             recent_tokens=new_hist,
-            in_tool=state.in_tool,
+            in_tool=in_tool,
             step=state.step + 1,
         )
         return StepResult(token_id=next_id, state=new_state)
 
     def snapshot(self, state: _HFState) -> StateSnapshot:
         torch = self.torch
-        cpu_kv = copy.deepcopy(state.past_key_values)
-        if hasattr(cpu_kv, "to"):
-            cpu_kv = cpu_kv.to("cpu")
-        elif isinstance(cpu_kv, (list, tuple)):
-            cpu_kv = [
-                t.detach().to("cpu", dtype=torch.float32) if hasattr(t, "detach") else t
-                for t in cpu_kv
-            ]
+        cpu_kv = _move_kv_cache(state.past_key_values, "cpu", dtype=torch.float32)
         payload = {
             "past_key_values": cpu_kv,
             "last_logits": None if state.last_logits is None else np.array(state.last_logits, copy=True),
@@ -329,7 +358,7 @@ class HFRwkv7Worker(ModelWorker):
     def restore(self, snapshot: StateSnapshot) -> _HFState:
         p = snapshot.payload
         return _HFState(
-            past_key_values=copy.deepcopy(p["past_key_values"]),
+            past_key_values=_move_kv_cache(p["past_key_values"], self.device),
             last_logits=None if p["last_logits"] is None else np.array(p["last_logits"], copy=True),
             recent_text=p["recent_text"],
             recent_tokens=list(p["recent_tokens"]),

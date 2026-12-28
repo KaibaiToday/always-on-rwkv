@@ -1,0 +1,333 @@
+"""True Always-On continuous RWKV state runtime for live interactive demos."""
+
+from __future__ import annotations
+
+from collections import deque
+from datetime import datetime
+from pathlib import Path
+import threading
+import time
+from typing import Any
+
+from always_on.core.assembler import StreamAssembler, Tokenizer
+from always_on.core.protocol import DEFAULT_SYSTEM_PROMPT
+from always_on.core.state import StateManager, StateVersion
+from always_on.expression.outbox import Outbox
+from always_on.immunity.ladder import ImmunityLadder
+from always_on.immunity.monitor import ImmunityMonitor
+from always_on.memory.gate import ValueGate
+from always_on.memory.log import EpisodicLog
+from always_on.memory.recall import RecallEngine
+from always_on.perception.adapters import EnvAggregator, TextAdapter
+from always_on.runtime.bus import InputBus
+from always_on.runtime.executive import Executive
+from always_on.runtime.parser import StreamParser
+from always_on.runtime.surprise import SurpriseGate
+from always_on.runtime.worker import ModelWorker, SamplingConfig
+
+
+class AlwaysOnLiveRuntime:
+    """Runs `Executive` in a background thread over a single continuous RWKV state."""
+
+    def __init__(
+        self,
+        *,
+        worker: ModelWorker,
+        tokenizer: Tokenizer,
+        log_dir: str | Path | None = None,
+        goal: str = "与用户保持自然对话；记住他关心的事；不确定时诚实说明。",
+        system_prompt: str = DEFAULT_SYSTEM_PROMPT,
+        env_period_s: float = 15.0,
+        snapshot_period_s: float = 10.0,
+        step_sleep_s: float = 0.02,
+        temperature: float = 0.7,
+        top_p: float = 0.8,
+        max_tool_tokens: int = 256,
+    ) -> None:
+        self.worker = worker
+        self.tokenizer = tokenizer
+        self.log_dir = Path(log_dir) if log_dir is not None else None
+        self.log_path = (self.log_dir / "live_episodes.jsonl") if self.log_dir is not None else None
+        self.goal = goal
+        self.system_prompt = system_prompt
+        self.env_period_s = float(env_period_s)
+        self.snapshot_period_s = float(snapshot_period_s)
+        self.step_sleep_s = float(step_sleep_s)
+
+        self._lock = threading.RLock()
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self.running = False
+
+        self.chat_history: list[dict[str, str]] = []
+        self._logs: list[str] = []
+        self._decoded_chunks: list[str] = []
+        self._decoded_cursor = 0
+        self._step_dts: deque[float] = deque(maxlen=32)
+
+        self.env_ticks = 0
+        self.preempt_count = 0
+        self.abort_count = 0
+        self.tool_delivered_count = 0
+        self._last_env_ts_seen = 0.0
+
+        self._init_components(temperature=temperature, top_p=top_p, max_tool_tokens=max_tool_tokens)
+
+    def _init_components(self, *, temperature: float, top_p: float, max_tool_tokens: int) -> None:
+        if self.worker.capabilities.supports_state_snapshot:
+            version = self.worker.snapshot(self.worker.initial_state()).version
+        else:
+            version = StateVersion(
+                weight_sha=str(getattr(self.worker, "weight_sha", "mock")),
+                adapter_sha=str(getattr(self.worker, "adapter_sha", "")),
+                tokenizer_sha=str(getattr(self.worker, "tokenizer_sha", "rwkv-world")),
+            )
+        self.state_mgr = StateManager(version, ring_size=8)
+        self.assembler = StreamAssembler(self.tokenizer)
+        self.parser = StreamParser(self.tokenizer)
+        self.bus = InputBus(min_source_interval_ms=50, max_interrupts_per_200ms=4)
+        self.env_agg = EnvAggregator(start_time=time.time())
+        self.outbox = Outbox(
+            min_interval_s=0.5,
+            max_per_minute=30,
+            sink=self._on_outbox_deliver,
+        )
+        self.monitor = ImmunityMonitor()
+        self.ladder = ImmunityLadder()
+        self.sampling = SamplingConfig(
+            temperature=float(temperature),
+            top_p=float(top_p),
+            repetition_penalty=1.08,
+        )
+        self.surprise_gate = SurpriseGate()
+        self.episodic_log = EpisodicLog(self.log_path)
+        self.recall_engine = RecallEngine(self.episodic_log, k=3, max_per_hour=1000)
+        self.value_gate = ValueGate()
+        self.text_adapter = TextAdapter(self.bus, src="user")
+        self.executive = Executive(
+            worker=self.worker,
+            assembler=self.assembler,
+            state_mgr=self.state_mgr,
+            parser=self.parser,
+            bus=self.bus,
+            env_agg=self.env_agg,
+            outbox=self.outbox,
+            monitor=self.monitor,
+            ladder=self.ladder,
+            sampling=self.sampling,
+            env_period_s=self.env_period_s,
+            snapshot_period_s=self.snapshot_period_s,
+            max_tool_tokens=max_tool_tokens,
+            surprise_gate=self.surprise_gate,
+            memory_log=self.episodic_log,
+            recall_engine=self.recall_engine,
+            value_gate=self.value_gate,
+        )
+
+    def _log(self, stage: str, message: str) -> None:
+        ts = datetime.now().strftime("%H:%M:%S")
+        self._logs.append(f"[{ts}] [{stage}] {message}")
+        if len(self._logs) > 250:
+            self._logs = self._logs[-250:]
+
+    def _on_outbox_deliver(self, text: str) -> None:
+        self.chat_history.append({"role": "assistant", "content": text})
+        self.tool_delivered_count += 1
+        self._log("TOOL_OUT", f"主动/被动输出 len={len(text)} chars | text={text[:48]!r}")
+
+    def _sync_decoded_stream(self) -> None:
+        token_log = self.executive._token_log
+        while self._decoded_cursor < len(token_log):
+            ids = token_log[self._decoded_cursor]
+            if ids:
+                self._decoded_chunks.append(self.tokenizer.decode(ids))
+            self._decoded_cursor += 1
+        if len(self._decoded_chunks) > 4000:
+            joined = "".join(self._decoded_chunks)[-24000:]
+            self._decoded_chunks = [joined]
+
+    def boot(self, now: float | None = None) -> None:
+        """Prefill system preamble, goal, initial <env>, and open <think>."""
+        with self._lock:
+            ts = time.time() if now is None else now
+            self.env_agg.last_env_ts = ts
+            self.env_agg.last_input_ts = ts
+            self.executive.boot(goal=self.goal, system_prompt=self.system_prompt, now=ts)
+            self._last_env_ts_seen = self.env_agg.last_env_ts
+            self._decoded_chunks.clear()
+            self._decoded_cursor = 0
+            self._sync_decoded_stream()
+            self._log(
+                "BOOT",
+                f"常驻状态初始化完成 | step={self.executive.state.step} | env_period={self.env_period_s}s",
+            )
+
+    def start(self) -> None:
+        """Start the background Always-On executive thread."""
+        with self._lock:
+            if not self.executive.booted:
+                self.boot()
+            self.running = True
+            if self._thread is None or not self._thread.is_alive():
+                self._stop_event.clear()
+                self._thread = threading.Thread(target=self._run_loop, name="AlwaysOnLoop", daemon=True)
+                self._thread.start()
+            self._log("RESUME", "后台常驻推理循环已启动")
+
+    def pause(self) -> None:
+        """Pause background stepping while keeping RWKV recurrent state intact."""
+        with self._lock:
+            self.running = False
+            self._log("PAUSE", f"后台常驻循环已暂停 | step={self.executive.state.step}")
+
+    def toggle(self) -> bool:
+        """Toggle running state and return new `running` flag."""
+        with self._lock:
+            if self.running:
+                self.pause()
+            else:
+                self.start()
+            return self.running
+
+    def stop(self, timeout_s: float = 2.0) -> None:
+        """Stop background thread cleanly."""
+        self.running = False
+        self._stop_event.set()
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=timeout_s)
+
+    def _step_locked(self, now: float) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        info = self.executive.tick_once(now)
+        self._step_dts.append(max(time.perf_counter() - t0, 1e-4))
+        self._sync_decoded_stream()
+
+        if self.env_agg.last_env_ts > self._last_env_ts_seen:
+            self._last_env_ts_seen = self.env_agg.last_env_ts
+            self.env_ticks += 1
+            self._log("ENV", f"注入 <env> 心跳 #{self.env_ticks} | step={self.executive.state.step}")
+
+        if info.get("preempted"):
+            self.preempt_count += 1
+            hits_n = self.executive.recall_hits[-1] if self.executive.recall_hits else 0
+            self._log("PREEMPT", f"Token 边界抢占完成 | recall_hits={hits_n}")
+        if info.get("aborted"):
+            self.abort_count += 1
+            self._log("ABORT", "原子段超长触发 <abort/>")
+        if info.get("immunity_action"):
+            self._log("IMMUNITY", f"触发免疫动作: {info['immunity_action']}")
+        return info
+
+    def step_once(self, now: float | None = None) -> dict[str, Any]:
+        """Execute one synchronous executive step (useful for tests/manual stepping)."""
+        with self._lock:
+            ts = time.time() if now is None else now
+            return self._step_locked(ts)
+
+    def _run_loop(self) -> None:
+        while not self._stop_event.is_set():
+            did_step = False
+            with self._lock:
+                if self.running and self.executive.booted:
+                    try:
+                        self._step_locked(time.time())
+                        did_step = True
+                    except Exception as exc:  # pragma: no cover - defensive runtime guard
+                        self.running = False
+                        self._log("ERROR", f"常驻循环异常已暂停: {exc!r}")
+            time.sleep(self.step_sleep_s if did_step else 0.05)
+
+    def submit_user_message(self, text: str) -> None:
+        """Enqueue a user `<input>` event to preempt the running stream at the next token boundary."""
+        clean = text.strip()
+        if not clean:
+            return
+        with self._lock:
+            now = time.time()
+            self.text_adapter.push_text(clean, now, final=True, needs_recall=True)
+            self.chat_history.append({"role": "user", "content": clean})
+            self._log("INPUT", f"入队 <input> 等待抢占 | text={clean[:40]!r}")
+
+    def inject_env_now(self) -> None:
+        """Force an immediate `<env>` heartbeat on the next/current step."""
+        with self._lock:
+            now = time.time()
+            self.executive._inject_env(now, note="manual_ping")
+            self._last_env_ts_seen = self.env_agg.last_env_ts
+            self.env_ticks += 1
+            self._sync_decoded_stream()
+            self._log("ENV", f"手动注入 <env> 心跳 #{self.env_ticks}")
+
+    def update_sampling(self, temperature: float, top_p: float = 0.8) -> None:
+        """Update sampling hyperparameters live."""
+        with self._lock:
+            self.sampling.temperature = float(temperature)
+            self.sampling.top_p = float(top_p)
+
+    def reset(self, goal: str | None = None) -> None:
+        """Reset RWKV continuous state and chat history while keeping L1 episodic memory."""
+        with self._lock:
+            if goal is not None and goal.strip():
+                self.goal = goal.strip()
+            self.chat_history.clear()
+            self.env_ticks = 0
+            self.preempt_count = 0
+            self.abort_count = 0
+            self.tool_delivered_count = 0
+            self.boot()
+            self._log("RESET", f"已重置常驻状态（保留情景记忆） | goal={self.goal!r}")
+
+    def raw_stream_text(self, max_chars: int = 12000) -> str:
+        """Return the continuous single-stream decoded text (tail-capped for UI)."""
+        with self._lock:
+            self._sync_decoded_stream()
+            full = "".join(self._decoded_chunks)
+            return full[-max_chars:] if len(full) > max_chars else full
+
+    def logs_text(self, max_lines: int = 80) -> str:
+        """Return recent structured runtime logs."""
+        with self._lock:
+            return "\n".join(self._logs[-max_lines:])
+
+    def memory_markdown(self) -> str:
+        """Render recent episodic memory entries as concise Markdown."""
+        with self._lock:
+            entries = self.episodic_log.recent(8)
+            if not entries:
+                return "_暂无情景记忆写入_"
+            lines = [f"- `[#{e.entry_id} {e.timestamp}]` ({e.speaker}) {e.text}" for e in reversed(entries)]
+            return "\n".join(lines)
+
+    def ui_snapshot(self) -> dict[str, Any]:
+        """Return a thread-safe snapshot of all Gradio UI panels."""
+        with self._lock:
+            stream = self.raw_stream_text()
+            think_text = ""
+            if "<think>" in stream:
+                think_text = stream.split("<think>")[-1].split("</think>")[0].strip()
+
+            recall_text = "（尚未触发 <recall> 检索）"
+            if "<recall " in stream:
+                tail = stream.split("<recall ")[-1]
+                recall_text = "<recall " + tail.split("</recall>")[0].strip()
+
+            avg_dt = (sum(self._step_dts) / len(self._step_dts)) if self._step_dts else 0.0
+            tok_s = round(1.0 / avg_dt, 1) if avg_dt > 0 else 0.0
+            lvl = self.monitor.level(time.time()).name
+            state_label = "运行中 (Always-On)" if self.running else "已暂停"
+            status_str = (
+                f"{state_label} | step={getattr(self.executive.state, 'step', 0)} | "
+                f"speed={tok_s} tok/s | <env>={self.env_ticks} | "
+                f"抢占={self.preempt_count} | <tool>={self.tool_delivered_count} | "
+                f"免疫={lvl} | 记忆={len(self.episodic_log.all_entries())}"
+            )
+            return {
+                "running": self.running,
+                "chat_history": list(self.chat_history),
+                "think_text": think_text,
+                "recall_text": recall_text,
+                "raw_stream": stream,
+                "memory_md": self.memory_markdown(),
+                "status_str": status_str,
+                "logs_text": self.logs_text(),
+            }

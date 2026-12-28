@@ -11,7 +11,14 @@ import tempfile
 from typing import Sequence
 
 from always_on.core.rwkv_tokenizer import RwkvWorldTokenizer
-from always_on.runtime.web_demo import AlwaysOnDemoEngine, build_hf_stream_generate_fn
+from always_on.runtime.hf_worker import HFRwkv7Worker
+from always_on.runtime.live_demo import AlwaysOnLiveRuntime
+from always_on.runtime.web_demo import (
+    AlwaysOnDemoEngine,
+    _load_hf_demo_model,
+    build_hf_stream_generate_fn,
+)
+from always_on.runtime.worker import MockWorker
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -23,6 +30,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--goal", default="与用户保持自然对话；记住他关心的事；不确定时诚实说明。")
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=7860)
+    parser.add_argument("--mode", choices=["always-on", "turn-based"], default="always-on")
+    parser.add_argument("--env-period", type=float, default=15.0)
+    parser.add_argument("--snapshot-period", type=float, default=10.0)
     parser.add_argument("--base-only", action="store_true")
     parser.add_argument("--share", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
@@ -32,19 +42,70 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.dry_run:
         with tempfile.TemporaryDirectory() as tmp:
+            if args.mode == "always-on":
+                worker = MockWorker(
+                    scripted_tokens=tok.encode("思考中。</think><tool>你好！常驻态已启动。</tool>")
+                )
+                rt = AlwaysOnLiveRuntime(
+                    worker=worker,
+                    tokenizer=tok,
+                    log_dir=tmp,
+                    goal=args.goal,
+                    env_period_s=args.env_period,
+                    snapshot_period_s=args.snapshot_period,
+                )
+                rt.boot()
+                for _ in range(4):
+                    rt.step_once()
+                rt.submit_user_message("今天下午三点提醒我开会")
+                for _ in range(16):
+                    rt.step_once()
+                print(json.dumps({"dry_run": True, "mode": "always-on", **rt.ui_snapshot()}, ensure_ascii=False, indent=2))
+                return 0
+
             def _mock_gen(prompt_ids: list[int], max_new_tokens: int, temp: float, top_p: float) -> list[int]:
                 return tok.encode("思考中，确认收到用户消息。</think><tool>你好！我已经记下你的安排。</tool>")
 
             engine = AlwaysOnDemoEngine(tokenizer=tok, generate_fn=_mock_gen, log_dir=tmp, goal=args.goal)
             r1 = engine.respond("今天下午三点提醒我开会")
             r2 = engine.respond("下午几点开会？")
-            print(json.dumps({"dry_run": True, "turn1": asdict(r1), "turn2": asdict(r2)}, ensure_ascii=False, indent=2))
+            print(json.dumps({"dry_run": True, "mode": "turn-based", "turn1": asdict(r1), "turn2": asdict(r2)}, ensure_ascii=False, indent=2))
             return 0
 
     try:
         import gradio as gr  # type: ignore[import-not-found]
     except ImportError as exc:
         raise SystemExit("Gradio is required for live UI. Install with `pip install gradio`.") from exc
+
+    if args.mode == "always-on":
+        _torch, model, device, base_model_name, used_adapter, _i3 = _load_hf_demo_model(
+            train_config_path=args.config,
+            adapter_dir=args.adapter_dir,
+            tokenizer=tok,
+            base_only=args.base_only,
+        )
+        worker = HFRwkv7Worker(
+            model,
+            tok,
+            device=device,
+            weight_sha=base_model_name,
+            adapter_sha=used_adapter or "",
+        )
+        rt = AlwaysOnLiveRuntime(
+            worker=worker,
+            tokenizer=tok,
+            log_dir=args.log_dir,
+            goal=args.goal,
+            env_period_s=args.env_period,
+            snapshot_period_s=args.snapshot_period,
+        )
+        rt.boot()
+        rt.start()
+        try:
+            _launch_always_on_ui(gr=gr, rt=rt, args=args, base_model_name=base_model_name, used_adapter=used_adapter)
+        finally:
+            rt.stop()
+        return 0
 
     stream_fn, base_model_name, used_adapter = build_hf_stream_generate_fn(
         train_config_path=args.config,
@@ -203,6 +264,121 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     demo.launch(server_name=args.host, server_port=args.port, share=args.share)
     return 0
+
+
+def _launch_always_on_ui(
+    *,
+    gr: object,
+    rt: AlwaysOnLiveRuntime,
+    args: argparse.Namespace,
+    base_model_name: str,
+    used_adapter: str | None,
+) -> None:
+    """Build and launch the true Always-On continuous-state Gradio UI."""
+    with gr.Blocks(title="Always-On RWKV Live Runtime") as demo:
+        gr.Markdown(
+            f"# Always-On RWKV 1.5B 常驻连续状态台 (True Always-On Loop)\n"
+            f"- **基座模型**：`{base_model_name}` | **LoRA 权重**：`{used_adapter or 'Base Only'}` | "
+            f"**模式**：`单条连续 RWKV State 流 + 后台 <env> 心跳 ({args.env_period}s) + Token 边界抢占`"
+        )
+        with gr.Row():
+            with gr.Column(scale=3):
+                chatbot_kwargs: dict[str, object] = {"label": "对话流 (<tool> 主动/被动输出)", "height": 460}
+                if "type" in inspect.signature(gr.Chatbot.__init__).parameters:
+                    chatbot_kwargs["type"] = "messages"
+                chatbot = gr.Chatbot(**chatbot_kwargs)
+                msg = gr.Textbox(
+                    label="输入消息（随时发送，将在下一个 Token 边界抢占注入 <input>）",
+                    placeholder="例如：今天晚上八点提醒我吃药 / 你现在在想什么？",
+                    lines=2,
+                )
+                with gr.Row():
+                    send_btn = gr.Button("发送 (<input> 抢占)", variant="primary")
+                    toggle_btn = gr.Button("暂停 / 继续常驻循环")
+                    env_btn = gr.Button("手动注入 <env> 心跳")
+                    clear_btn = gr.Button("重置常驻状态（保留记忆）")
+                    refresh_btn = gr.Button("刷新状态")
+                temp_slider = gr.Slider(0.1, 1.2, value=0.7, step=0.05, label="Temperature")
+
+            with gr.Column(scale=2):
+                goal_box = gr.Textbox(label="<|goal|> 当前长期目标", value=args.goal, lines=2)
+                think_box = gr.Textbox(label="<think> 当前思考片段", lines=6, interactive=False)
+                recall_box = gr.Textbox(label="<recall> 最近召回命中", lines=4, interactive=False)
+                memory_md = gr.Markdown(label="L1 情景记忆库", value=rt.memory_markdown())
+                status_box = gr.Textbox(label="常驻状态与免疫遥测", lines=2, interactive=False)
+
+        with gr.Row():
+            raw_stream_box = gr.Textbox(
+                label="完整连续原始 Token 流 (Single Continuous RWKV State Stream)",
+                value=rt.raw_stream_text(),
+                lines=14,
+                max_lines=26,
+                interactive=False,
+            )
+
+        with gr.Row():
+            engine_log_box = gr.Textbox(
+                label="引擎工作日志 (Engine Working Log)",
+                value=rt.logs_text(),
+                lines=10,
+                max_lines=20,
+                interactive=False,
+            )
+
+        def _snap_tuple():
+            s = rt.ui_snapshot()
+            return (
+                s["chat_history"],
+                s["think_text"],
+                s["raw_stream"],
+                s["recall_text"],
+                s["memory_md"],
+                s["status_str"],
+                s["logs_text"],
+            )
+
+        def _on_submit(user_text: str):
+            if user_text.strip():
+                rt.submit_user_message(user_text.strip())
+            return ("", *_snap_tuple())
+
+        def _on_toggle():
+            rt.toggle()
+            return _snap_tuple()
+
+        def _on_env():
+            rt.inject_env_now()
+            return _snap_tuple()
+
+        def _on_clear(goal_text: str):
+            rt.reset(goal=goal_text)
+            return _snap_tuple()
+
+        def _on_temp_change(temp_val: float):
+            rt.update_sampling(float(temp_val))
+
+        refresh_outputs = [
+            chatbot,
+            think_box,
+            raw_stream_box,
+            recall_box,
+            memory_md,
+            status_box,
+            engine_log_box,
+        ]
+        send_btn.click(_on_submit, [msg], [msg, *refresh_outputs])
+        msg.submit(_on_submit, [msg], [msg, *refresh_outputs])
+        toggle_btn.click(_on_toggle, None, refresh_outputs)
+        env_btn.click(_on_env, None, refresh_outputs)
+        clear_btn.click(_on_clear, [goal_box], refresh_outputs)
+        refresh_btn.click(_snap_tuple, None, refresh_outputs)
+        temp_slider.change(_on_temp_change, [temp_slider], None)
+
+        if hasattr(gr, "Timer"):
+            timer = gr.Timer(1.0)
+            timer.tick(_snap_tuple, None, refresh_outputs)
+
+    demo.launch(server_name=args.host, server_port=args.port, share=args.share)
 
 
 if __name__ == "__main__":
