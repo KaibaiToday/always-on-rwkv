@@ -33,6 +33,13 @@ def test_always_on_demo_engine_two_turns_with_recall(tmp_path: Path) -> None:
     assert "开会" in r2.recalled_items[0]
     assert r2.tool_reply == "你今天下午三点要开会。"
     assert r2.episode_count == 2
+    assert "Turn #1" in r2.full_stream_text
+    assert "Turn #2" in r2.full_stream_text
+    assert "<input " in r2.full_stream_text
+    assert "<think>" in r2.full_stream_text
+    assert "</think>" in r2.full_stream_text
+    assert "好的，下午三点提醒你。" in r2.full_stream_text
+    assert "你今天下午三点要开会。" in r2.full_stream_text
 
     logs = engine.logs_text()
     for tag in ("[BOOT]", "[INPUT]", "[RECALL]", "[PROMPT]", "[GENERATE]", "[PARSER]", "[MEMORY]"):
@@ -54,6 +61,8 @@ def test_always_on_demo_engine_respond_stream_yields_incremental_chunks(tmp_path
     assert chunks[-1].think_text == "整理思路。"
     assert chunks[-1].tool_reply == "流式回复完成。"
     assert chunks[-1].raw_decoded == "整理思路。</think><tool>流式回复完成。</tool>"
+    assert "<input " in chunks[-1].full_stream_text
+    assert "<think>整理思路。</think><tool>流式回复完成。</tool>" in chunks[-1].full_stream_text
     assert chunks[-1].episode_count == 1
     assert "[STREAM_START]" in engine.logs_text()
 

@@ -38,6 +38,7 @@ class DemoTurnResult:
     think_text: str
     tool_reply: str
     raw_decoded: str
+    full_stream_text: str
     recalled_items: tuple[str, ...]
     forbidden_hits: tuple[str, ...]
     latency_s: float
@@ -53,6 +54,7 @@ class DemoStreamChunk:
     think_text: str
     tool_reply: str
     raw_decoded: str
+    full_stream_text: str
     recalled_items: tuple[str, ...]
     forbidden_hits: tuple[str, ...]
     latency_s: float
@@ -104,6 +106,7 @@ class AlwaysOnDemoEngine:
         self.history: list[tuple[str, str]] = []
         self._event_seq = 0
         self._logs: list[str] = []
+        self._turn_streams: list[str] = []
         self._log("BOOT", f"初始化引擎 | goal={self.goal!r} | 已有情景记忆={len(self.episodic_log.all_entries())}")
 
     def _log(self, stage: str, message: str) -> None:
@@ -116,9 +119,17 @@ class AlwaysOnDemoEngine:
         """Return recent structured engine logs for UI display."""
         return "\n".join(self._logs[-max_lines:])
 
+    def full_stream_text(self, active_turn: str | None = None) -> str:
+        """Return full multi-turn raw token stream (prompt + generated outputs)."""
+        parts = list(self._turn_streams)
+        if active_turn is not None:
+            parts.append(active_turn)
+        return "\n\n".join(parts)
+
     def reset(self, goal: str | None = None) -> None:
         """Clear conversation turns (optionally updating `<|goal|>`)."""
         self.history.clear()
+        self._turn_streams.clear()
         if goal is not None and goal.strip():
             self.goal = goal.strip()
         self._log("RESET", f"已清空多轮上下文（保留情景记忆） | goal={self.goal!r}")
@@ -185,6 +196,8 @@ class AlwaysOnDemoEngine:
         self._log("RECALL", f"BM25 检索完成: hits={len(hits)} {hit_ids if hit_ids else ''}".strip())
 
         prompt_ids = self._build_prompt_ids(user_text, hits)
+        prompt_text = self.tokenizer.decode(prompt_ids)
+        turn_prefix = f"===== Turn #{self._event_seq} (input-driven) =====\n{prompt_text}"
         self._log("PROMPT", f"组装完成: prompt_tokens={len(prompt_ids)} | history_turns={len(self.history)}")
         t0 = time.perf_counter()
         if self.generate_fn is not None:
@@ -225,12 +238,16 @@ class AlwaysOnDemoEngine:
         self.history.append((user_text, tool_reply))
         if len(self.history) > 6:
             self.history = self.history[-6:]
+        self._turn_streams.append(turn_prefix + decoded)
+        if len(self._turn_streams) > 20:
+            self._turn_streams = self._turn_streams[-20:]
 
         return DemoTurnResult(
             user_text=user_text,
             think_text=think_text,
             tool_reply=tool_reply,
             raw_decoded=decoded,
+            full_stream_text=self.full_stream_text(),
             recalled_items=recalled_strs,
             forbidden_hits=forbidden_hits,
             latency_s=latency_s,
@@ -259,6 +276,8 @@ class AlwaysOnDemoEngine:
         self._log("RECALL", f"BM25 检索完成: hits={len(hits)} {hit_ids if hit_ids else ''}".strip())
 
         prompt_ids = self._build_prompt_ids(user_text, hits)
+        prompt_text = self.tokenizer.decode(prompt_ids)
+        turn_prefix = f"===== Turn #{self._event_seq} (input-driven) =====\n{prompt_text}"
         self._log("PROMPT", f"组装完成: prompt_tokens={len(prompt_ids)} | history_turns={len(self.history)}")
         self._log("STREAM_START", f"开始逐 Token 流式解码 (max_new_tokens={max_new_tokens})")
 
@@ -284,6 +303,7 @@ class AlwaysOnDemoEngine:
                 think_text=think_text,
                 tool_reply=tool_reply,
                 raw_decoded=decoded,
+                full_stream_text=self.full_stream_text(turn_prefix + decoded),
                 recalled_items=recalled_strs,
                 forbidden_hits=(),
                 latency_s=round(time.perf_counter() - t0, 3),
@@ -317,12 +337,16 @@ class AlwaysOnDemoEngine:
         self.history.append((user_text, tool_reply))
         if len(self.history) > 6:
             self.history = self.history[-6:]
+        self._turn_streams.append(turn_prefix + decoded)
+        if len(self._turn_streams) > 20:
+            self._turn_streams = self._turn_streams[-20:]
 
         yield DemoStreamChunk(
             is_final=True,
             think_text=think_text,
             tool_reply=tool_reply,
             raw_decoded=decoded,
+            full_stream_text=self.full_stream_text(),
             recalled_items=recalled_strs,
             forbidden_hits=forbidden_hits,
             latency_s=latency_s,

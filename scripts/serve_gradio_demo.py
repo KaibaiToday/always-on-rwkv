@@ -84,15 +84,19 @@ def main(argv: Sequence[str] | None = None) -> int:
 
             with gr.Column(scale=2):
                 goal_box = gr.Textbox(label="<|goal|> 当前长期目标", value=args.goal, lines=2)
-                think_box = gr.Textbox(label="<think> 本轮内心独白", lines=5, interactive=False)
-                raw_stream_box = gr.Textbox(
-                    label="原始 Token 流 (Live Raw Stream)",
-                    lines=5,
-                    interactive=False,
-                )
-                recall_box = gr.Textbox(label="<recall> 本轮召回命中", lines=3, interactive=False)
+                think_box = gr.Textbox(label="<think> 本轮内心独白", lines=6, interactive=False)
+                recall_box = gr.Textbox(label="<recall> 本轮召回命中", lines=4, interactive=False)
                 memory_md = gr.Markdown(label="L1 情景记忆库", value=engine.memory_markdown())
                 status_box = gr.Textbox(label="运行遥测与 I3 校验", lines=2, interactive=False)
+
+        with gr.Row():
+            raw_stream_box = gr.Textbox(
+                label="完整原始 Token 流 (Full Raw Token Stream: Prompt + 所有历史输出)",
+                value=engine.full_stream_text(),
+                lines=12,
+                max_lines=24,
+                interactive=False,
+            )
 
         with gr.Row():
             engine_log_box = gr.Textbox(
@@ -116,7 +120,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     history,
                     "",
                     "",
-                    "",
+                    engine.full_stream_text(),
                     "",
                     engine.memory_markdown(),
                     "请输入消息。",
@@ -160,7 +164,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     list(history),
                     "",
                     chunk.think_text,
-                    chunk.raw_decoded,
+                    chunk.full_stream_text,
                     recall_str,
                     engine.memory_markdown(),
                     status_str,
@@ -172,7 +176,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return (
                 [],
                 "",
-                "",
+                engine.full_stream_text(),
                 "",
                 engine.memory_markdown(),
                 "已重置多轮上下文，情景记忆已保留。",
