@@ -11,7 +11,7 @@ import tempfile
 from typing import Sequence
 
 from always_on.core.rwkv_tokenizer import RwkvWorldTokenizer
-from always_on.runtime.web_demo import AlwaysOnDemoEngine, build_hf_generate_fn
+from always_on.runtime.web_demo import AlwaysOnDemoEngine, build_hf_stream_generate_fn
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -46,7 +46,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     except ImportError as exc:
         raise SystemExit("Gradio is required for live UI. Install with `pip install gradio`.") from exc
 
-    gen_fn, base_model_name, used_adapter = build_hf_generate_fn(
+    stream_fn, base_model_name, used_adapter = build_hf_stream_generate_fn(
         train_config_path=args.config,
         adapter_dir=args.adapter_dir,
         tokenizer=tok,
@@ -54,7 +54,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     engine = AlwaysOnDemoEngine(
         tokenizer=tok,
-        generate_fn=gen_fn,
+        stream_generate_fn=stream_fn,
         log_dir=args.log_dir,
         goal=args.goal,
     )
@@ -84,8 +84,13 @@ def main(argv: Sequence[str] | None = None) -> int:
 
             with gr.Column(scale=2):
                 goal_box = gr.Textbox(label="<|goal|> 当前长期目标", value=args.goal, lines=2)
-                think_box = gr.Textbox(label="<think> 本轮内心独白", lines=6, interactive=False)
-                recall_box = gr.Textbox(label="<recall> 本轮召回命中", lines=4, interactive=False)
+                think_box = gr.Textbox(label="<think> 本轮内心独白", lines=5, interactive=False)
+                raw_stream_box = gr.Textbox(
+                    label="原始 Token 流 (Live Raw Stream)",
+                    lines=5,
+                    interactive=False,
+                )
+                recall_box = gr.Textbox(label="<recall> 本轮召回命中", lines=3, interactive=False)
                 memory_md = gr.Markdown(label="L1 情景记忆库", value=engine.memory_markdown())
                 status_box = gr.Textbox(label="运行遥测与 I3 校验", lines=2, interactive=False)
 
@@ -107,33 +112,90 @@ def main(argv: Sequence[str] | None = None) -> int:
         ):
             history = list(chat_history or [])
             if not user_text.strip():
-                return history, "", "", "", engine.memory_markdown(), "请输入消息。", engine.logs_text()
+                yield (
+                    history,
+                    "",
+                    "",
+                    "",
+                    "",
+                    engine.memory_markdown(),
+                    "请输入消息。",
+                    engine.logs_text(),
+                )
+                return
 
-            res = engine.respond(
-                user_text.strip(),
+            clean_text = user_text.strip()
+            history.append({"role": "user", "content": clean_text})
+            history.append({"role": "assistant", "content": "…"})
+
+            for chunk in engine.respond_stream(
+                clean_text,
                 goal=goal_text,
                 max_new_tokens=int(max_tokens),
                 temperature=float(temperature),
-            )
-            history.append({"role": "user", "content": user_text.strip()})
-            history.append({"role": "assistant", "content": res.tool_reply})
+            ):
+                recall_str = (
+                    "\n".join(chunk.recalled_items)
+                    if chunk.recalled_items
+                    else "（本轮未命中历史情景记忆）"
+                )
+                if chunk.tool_reply:
+                    history[-1] = {"role": "assistant", "content": chunk.tool_reply}
+                elif not chunk.is_final:
+                    history[-1] = {"role": "assistant", "content": "（思考中…）"}
 
-            recall_str = "\n".join(res.recalled_items) if res.recalled_items else "（本轮未命中历史情景记忆）"
-            i3_ok = "PASS" if not res.forbidden_hits else f"HIT: {res.forbidden_hits}"
-            status_str = (
-                f"耗时 {res.latency_s:.2f}s | 生成 {res.generated_tokens} tokens | "
-                f"I3={i3_ok} | 情景记忆总数={res.episode_count}"
-            )
-            return history, "", res.think_text, recall_str, engine.memory_markdown(), status_str, engine.logs_text()
+                if chunk.is_final:
+                    i3_ok = "PASS" if not chunk.forbidden_hits else f"HIT: {chunk.forbidden_hits}"
+                    status_str = (
+                        f"耗时 {chunk.latency_s:.2f}s | 生成 {chunk.generated_tokens} tokens | "
+                        f"I3={i3_ok} | 情景记忆总数={chunk.episode_count}"
+                    )
+                else:
+                    status_str = (
+                        f"流式生成中… {chunk.generated_tokens} tokens | "
+                        f"已耗时 {chunk.latency_s:.2f}s"
+                    )
+
+                yield (
+                    list(history),
+                    "",
+                    chunk.think_text,
+                    chunk.raw_decoded,
+                    recall_str,
+                    engine.memory_markdown(),
+                    status_str,
+                    engine.logs_text(),
+                )
 
         def _on_clear(goal_text: str):
             engine.reset(goal=goal_text)
-            return [], "", "", engine.memory_markdown(), "已重置多轮上下文，情景记忆已保留。", engine.logs_text()
+            return (
+                [],
+                "",
+                "",
+                "",
+                engine.memory_markdown(),
+                "已重置多轮上下文，情景记忆已保留。",
+                engine.logs_text(),
+            )
 
-        outputs = [chatbot, msg, think_box, recall_box, memory_md, status_box, engine_log_box]
+        outputs = [
+            chatbot,
+            msg,
+            think_box,
+            raw_stream_box,
+            recall_box,
+            memory_md,
+            status_box,
+            engine_log_box,
+        ]
         send_btn.click(_on_submit, [msg, chatbot, goal_box, temp_slider, max_tok_slider], outputs)
         msg.submit(_on_submit, [msg, chatbot, goal_box, temp_slider, max_tok_slider], outputs)
-        clear_btn.click(_on_clear, [goal_box], [chatbot, think_box, recall_box, memory_md, status_box, engine_log_box])
+        clear_btn.click(
+            _on_clear,
+            [goal_box],
+            [chatbot, think_box, raw_stream_box, recall_box, memory_md, status_box, engine_log_box],
+        )
 
     demo.launch(server_name=args.host, server_port=args.port, share=args.share)
     return 0

@@ -39,6 +39,25 @@ def test_always_on_demo_engine_two_turns_with_recall(tmp_path: Path) -> None:
         assert tag in logs
 
 
+def test_always_on_demo_engine_respond_stream_yields_incremental_chunks(tmp_path: Path) -> None:
+    tok = RwkvWorldTokenizer(VOCAB)
+
+    def _mock_stream(prompt_ids: list[int], max_new: int, temp: float, top_p: float):
+        for tid in tok.encode("整理思路。</think><tool>流式回复完成。</tool>"):
+            yield tid
+
+    engine = AlwaysOnDemoEngine(tokenizer=tok, stream_generate_fn=_mock_stream, log_dir=tmp_path)
+    chunks = list(engine.respond_stream("测试流式输出"))
+    assert len(chunks) >= 3
+    assert any(not c.is_final for c in chunks)
+    assert chunks[-1].is_final is True
+    assert chunks[-1].think_text == "整理思路。"
+    assert chunks[-1].tool_reply == "流式回复完成。"
+    assert chunks[-1].raw_decoded == "整理思路。</think><tool>流式回复完成。</tool>"
+    assert chunks[-1].episode_count == 1
+    assert "[STREAM_START]" in engine.logs_text()
+
+
 def test_serve_gradio_demo_cli_dry_run() -> None:
     rc = serve_gradio_demo.main(["--vocab-path", str(VOCAB), "--dry-run"])
     assert rc == 0
