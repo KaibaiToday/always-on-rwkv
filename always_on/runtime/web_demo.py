@@ -1,0 +1,285 @@
+"""Stateful interactive web-demo engine for Always-On RWKV (I1-I8 + L1 Episodic Recall)."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+import time
+from typing import Any, Callable, Sequence
+
+from always_on.core.assembler import StreamAssembler, Tokenizer
+from always_on.core.protocol import (
+    FORBIDDEN_PHRASES,
+    EnvEvent,
+    InputEvent,
+    RecallItem,
+)
+from always_on.memory.log import EpisodicLog
+from always_on.memory.recall import RecallEngine
+from always_on.runtime.hf_worker import ForbiddenPhraseLogitsFilter
+from always_on.runtime.parser import StreamParser
+from always_on.train.cloud_runner import load_train_config
+from always_on.train.lora_sft import (
+    install_t4_rwkv7_fallback,
+    parse_lora_sft_config,
+    should_use_fused_recurrent,
+)
+
+GenerateFn = Callable[[list[int], int, float, float], list[int]]
+
+
+@dataclass(frozen=True)
+class DemoTurnResult:
+    """Structured output for a single interactive web-demo turn."""
+
+    user_text: str
+    think_text: str
+    tool_reply: str
+    raw_decoded: str
+    recalled_items: tuple[str, ...]
+    forbidden_hits: tuple[str, ...]
+    latency_s: float
+    generated_tokens: int
+    episode_count: int
+
+
+class AlwaysOnDemoEngine:
+    """Maintains multi-turn Always-On RWKV prompt state, L1 episodic log, and I3 checks."""
+
+    def __init__(
+        self,
+        *,
+        tokenizer: Tokenizer,
+        generate_fn: GenerateFn,
+        log_dir: str | Path | None = None,
+        goal: str = "与用户保持自然对话；记住他关心的事；不确定时诚实说明。",
+    ) -> None:
+        self.tokenizer = tokenizer
+        self.assembler = StreamAssembler(tokenizer)
+        self.generate_fn = generate_fn
+        self.goal = goal
+        self.log_path = (Path(log_dir) / "demo_episodes.jsonl") if log_dir is not None else None
+        self.episodic_log = EpisodicLog(self.log_path)
+        self.recall_engine = RecallEngine(self.episodic_log, k=3, max_per_hour=1000)
+        self.history: list[tuple[str, str]] = []
+        self._event_seq = 0
+
+    def reset(self, goal: str | None = None) -> None:
+        """Clear conversation turns (optionally updating `<|goal|>`)."""
+        self.history.clear()
+        if goal is not None and goal.strip():
+            self.goal = goal.strip()
+
+    def memory_markdown(self) -> str:
+        """Render recent episodic memory entries as concise Markdown."""
+        entries = self.episodic_log.recent(8)
+        if not entries:
+            return "_暂无情景记忆写入_"
+        lines = [f"- `[#{e.entry_id} {e.timestamp}]` ({e.speaker}) {e.text}" for e in reversed(entries)]
+        return "\n".join(lines)
+
+    def _build_prompt_ids(self, user_text: str, recall_hits: Sequence[RecallItem]) -> list[int]:
+        now_str = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
+        segs = [
+            self.assembler.render_preamble(goal=self.goal),
+            self.assembler.render_env(EnvEvent(t=now_str, idle=0.0, since_memo=0)),
+        ]
+        if recall_hits:
+            r_seg = self.assembler.render_recall(user_text, recall_hits)
+            if r_seg is not None:
+                segs.append(r_seg)
+
+        for idx, (u_prev, a_prev) in enumerate(self.history[-6:], start=1):
+            segs.append(
+                self.assembler.render_input(
+                    InputEvent(src="user", event_id=f"h{idx}", pri=0, text=u_prev, final=True)
+                )
+            )
+            segs.append(self.assembler.render_think_body("已收到。", forced_close=False))
+            segs.append(self.assembler.render_tool(a_prev))
+
+        self._event_seq += 1
+        segs.append(
+            self.assembler.render_input(
+                InputEvent(src="user", event_id=self._event_seq, pri=1, text=user_text, final=True)
+            )
+        )
+        segs.append(self.assembler.open_think())
+
+        ids: list[int] = []
+        for seg in segs:
+            ids.extend(seg.token_ids)
+        return ids
+
+    def respond(
+        self,
+        user_text: str,
+        *,
+        goal: str | None = None,
+        max_new_tokens: int = 192,
+        temperature: float = 0.7,
+        top_p: float = 0.8,
+    ) -> DemoTurnResult:
+        """Run one end-to-end turn with recall injection, generation, and I1/I3 parsing."""
+        if goal is not None and goal.strip():
+            self.goal = goal.strip()
+
+        now_ts = time.time()
+        hits = self.recall_engine.retrieve(user_text, now=now_ts)
+        recalled_strs = tuple(f"[#{h.entry_id} {h.timestamp}] {h.text}" for h in hits)
+
+        prompt_ids = self._build_prompt_ids(user_text, hits)
+        t0 = time.perf_counter()
+        gen_ids = self.generate_fn(prompt_ids, max_new_tokens, temperature, top_p)
+        latency_s = round(time.perf_counter() - t0, 3)
+
+        decoded = self.tokenizer.decode(list(gen_ids))
+        forbidden_hits = tuple(s for s in FORBIDDEN_PHRASES if s in decoded)
+
+        parser = StreamParser(self.tokenizer)
+        parser.on_orchestrator_open_think()
+        for tid in gen_ids:
+            parser.push(tid)
+        tool_events = [ev.text for ev in parser.take_tool_events() if ev.status == "ok"]
+
+        think_text = decoded.split("</think>")[0].strip() if "</think>" in decoded else decoded.strip()
+        if tool_events:
+            tool_reply = "\n".join(tool_events).strip()
+        elif "<tool>" in decoded:
+            tool_reply = decoded.split("<tool>", 1)[1].replace("</tool>", "").strip()
+        else:
+            tool_reply = decoded.replace("</think>", "").strip() or "（模型未输出有效回复）"
+
+        # Log user turn to L1 EpisodicLog for subsequent recall
+        self.episodic_log.append(
+            timestamp=datetime.now().strftime("%H:%M:%S"),
+            kind="input",
+            speaker="user",
+            text=user_text,
+            surprise=2.5,
+            z_score=2.5,
+            importance=2.5,
+        )
+        self.history.append((user_text, tool_reply))
+        if len(self.history) > 6:
+            self.history = self.history[-6:]
+
+        return DemoTurnResult(
+            user_text=user_text,
+            think_text=think_text,
+            tool_reply=tool_reply,
+            raw_decoded=decoded,
+            recalled_items=recalled_strs,
+            forbidden_hits=forbidden_hits,
+            latency_s=latency_s,
+            generated_tokens=len(gen_ids),
+            episode_count=len(self.episodic_log.all_entries()),
+        )
+
+
+def build_hf_generate_fn(
+    *,
+    train_config_path: str | Path,
+    adapter_dir: str | Path | None,
+    tokenizer: Tokenizer,
+    base_only: bool = False,
+) -> tuple[GenerateFn, str, str | None]:
+    """Load HF RWKV-7 1.5B + LoRA adapter on CUDA/CPU and return a `GenerateFn`."""
+    try:
+        import torch
+        from transformers import (
+            AutoModelForCausalLM,
+            LogitsProcessor,
+            LogitsProcessorList,
+            StoppingCriteria,
+            StoppingCriteriaList,
+        )
+        from peft import PeftModel
+    except ImportError as exc:
+        raise SystemExit(
+            f"Missing cloud GPU inference dependency ({exc}). Install `.[cloud-gpu]`."
+        ) from exc
+
+    try:
+        import fla  # type: ignore[import-not-found]  # noqa: F401
+    except ImportError:
+        pass
+
+    cfg = load_train_config(train_config_path)
+    sft_cfg = parse_lora_sft_config(cfg, "S1")
+    dtype = torch.bfloat16 if sft_cfg.dtype == "bf16" else torch.float16
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+
+    base_model = AutoModelForCausalLM.from_pretrained(
+        sft_cfg.base_model,
+        torch_dtype=dtype,
+        trust_remote_code=True,
+    )
+    if device == "cuda":
+        props = torch.cuda.get_device_properties(0)
+        major = getattr(props, "major", None)
+        smem = getattr(props, "shared_memory_per_block_optin", None) or getattr(
+            props, "shared_memory_per_block", None
+        )
+        if should_use_fused_recurrent(compute_capability_major=major, shared_mem_bytes=smem):
+            install_t4_rwkv7_fallback(torch)
+
+    model: Any = base_model
+    used_adapter: str | None = None
+    if not base_only and adapter_dir and Path(adapter_dir).exists():
+        model = PeftModel.from_pretrained(base_model, str(adapter_dir))
+        used_adapter = str(adapter_dir)
+
+    model.to(device)
+    model.eval()
+
+    model_vocab = int(getattr(getattr(model, "config", None), "vocab_size", 65536))
+    tok_vocab = getattr(tokenizer, "vocab_size", model_vocab)
+    max_vocab = min(model_vocab, tok_vocab)
+    i3_filter = ForbiddenPhraseLogitsFilter(
+        vocab_decode_fn=lambda tid: tokenizer.decode([tid]) if tid < tok_vocab else "",
+        vocab_size=max_vocab,
+    )
+
+    def _generate(
+        prompt_ids: list[int],
+        max_new_tokens: int,
+        temperature: float,
+        top_p: float,
+    ) -> list[int]:
+        prompt_len = len(prompt_ids)
+
+        class _I3Proc(LogitsProcessor):
+            def __call__(self, input_ids: Any, scores: Any) -> Any:
+                gen = input_ids[0, prompt_len:].tolist()
+                recent = tokenizer.decode(gen[-24:]) if gen else ""
+                in_tool = "<tool>" in recent and "</tool>" not in recent.split("<tool>")[-1]
+                bad_ids = i3_filter.blocked_token_ids(recent, in_tool=in_tool)
+                if bad_ids:
+                    scores[:, bad_ids] = float("-inf")
+                return scores
+
+        class _StopOnToolClose(StoppingCriteria):
+            def __call__(self, input_ids: Any, scores: Any, **kwargs: Any) -> bool:
+                gen = input_ids[0, prompt_len:].tolist()
+                if len(gen) < 3:
+                    return False
+                return "</tool>" in tokenizer.decode(gen[-12:])
+
+        input_tensor = torch.tensor([prompt_ids], dtype=torch.long, device=device)
+        do_sample = temperature > 0.05
+        with torch.inference_mode():
+            out_ids = model.generate(
+                input_ids=input_tensor,
+                max_new_tokens=max_new_tokens,
+                do_sample=do_sample,
+                temperature=max(0.05, float(temperature)),
+                top_p=float(top_p),
+                use_cache=True,
+                logits_processor=LogitsProcessorList([_I3Proc()]),
+                stopping_criteria=StoppingCriteriaList([_StopOnToolClose()]),
+            )
+        return out_ids[0, prompt_len:].tolist()
+
+    return _generate, sft_cfg.base_model, used_adapter
