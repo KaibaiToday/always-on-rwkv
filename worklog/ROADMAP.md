@@ -46,4 +46,5 @@
 - [x] 修复 `</think>` 后惯性吐 `<tool>` 沉默问题（`forced_close=True` + `should_stop_generation` + 对称 GRPO Unlikelihood + `datasets/temporal_v3/`）
 - [x] 使用 `datasets/temporal_v3/mixed_s3_train.jsonl` 跑足 `327` SFT 步收敛（`silence_correct_rate=1.0`）+ 2 轮定向 GRPO/RAFT（`o4_memory_score=0.875 -> STAY_L1_L2`）
 - [x] 实现“沉默即低功耗”自适应节律、`--train-mode full` 全参数 Group-GRPO、官方 RWKV/HF 语料适配器并默认禁用 `<abort/>` 主动阻断
-- [ ] 使用官方 RWKV 日常对话适配语料 + `lr=3e-6` 全参 RL（封堵 `<memo>` 替代 `<tool>`）复训，冲刺 §10.4 上线门禁全绿
+- [x] `v5` 日常对话去偏 + `lr=3e-6` 全参 Group-GRPO（封堵 `<memo>` 劫持与长 `<think>`）：`5-suite 1.0`、纯状态记忆 `3/4` 通过
+- [ ] 增加 RL 用户原话复读（echo）惩罚并校准低功耗免疫阈值，冲刺 §10.4 上线门禁全绿

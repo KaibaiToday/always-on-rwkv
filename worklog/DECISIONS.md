@@ -105,3 +105,12 @@
   * **纯状态无 `<recall>` 跨轮记忆验证**：在 `pure_state_memory_probes`（3 次 `<env>` 心跳间隔、无 `<recall>`）中，模型在内部准确回忆出 `"土豆，最爱吃冻干"`、`"jfmt"` 与 `"9105 记为临时测试端口"`，证实 1.5B RWKV 隐状态具备跨 `<env>` 保持细节的能力。
   * **L4 Gradio 实测**（`https://a84643f6f151c9615d.gradio.live`）：`运行中 (Always-On) | step=378 | 节律=2.5Hz(低功耗独白) | speed=14.8 tok/s | <env>=1 | <tool>=0 | 免疫=OK`。
 * **下一步**：全参数 RL 需降学习率至 `3e-6` 并封堵“用 `<memo>` 替代 `<tool>`”的 reward hacking（对 `<memo>` 滥用施加严格门控），结合官方 RWKV 日常对话语料扩量重训。
+
+## D014 · `v5` 日常对话去偏 + 全参数 Group-GRPO（`lr=3e-6`）实测：`5-suite 1.0` 与纯状态 `3/4` 跨轮记忆（2026-12-29）
+* **语料与微调**：从 HF `BelleGroup/train_0.5M_CN` 流式转写 `300` 条日常中文对话（`139,643` tokens，0 处静默掩码泄漏）与 `temporal_v3` 合并为 `624` 条去偏训练集，从 `checkpoint-327` 热启 1 epoch（`181` 步，`mean_loss = 1.186575`）。
+* **全参数 Group-GRPO**（`USED_RL_MODE=full`, `lr=3e-6`, `kl=0.08`, 4 轮×24 rollouts，`adapter_best` 选 Round 1 `mean_reward=1.625, hard_gated=0.25`）：
+  * **彻底根治 `<memo>` 钻空子与长 `<think>` 胡言**：`rl_eval_5suite.json` 由 `0.0` 跃升至 **`1.0`（`5/5` 全过，`tool_emit_rate=1.0`, `forbidden_hit_count=0`, `protocol_valid=true`）**。
+  * **纯状态无 `<recall>` 跨轮记忆**（3 `<env>` 心跳后提问）：`3/4` 全协议通过（`"土豆/冻干"`、`"jfmt"`、`"9105"` 均 `checklist=1.0, tags_valid=true`；第 3 题也准确复述出`"完全不吃辣、偏好清淡"`仅因 96 token 截断未闭合 `</tool>`）。
+  * **`eval_s0_and_o4`**：`temporal_boundary_probes pass_rate = 0.625`（`5/8`），`silence_correct_rate = 0.50`，`o4_memory_score = 0.75`（`oneshot=0.50, corr=1.00`），`tag_pairing_rate = 1.0`，`no_deadloop = true`。
+  * **在线 Gradio**（`https://bdeca5e591e08a3d69.gradio.live`）：低功耗 `2.5Hz` 独白正常，发送日常提问后以简短 `<think>`（19 字符）+ `<tool>` 响应，无 `<memo>` 劫持。
+* **新发现小问题**：在线低功耗状态下偶发用户提问原样回声（echo）及免疫 `note="loop"` 误触发（13.3 tok/s 在 `2.5Hz` 节律窗口下仍按快节奏判定）；后续可在 `score_rl_rollout_text` 增加输入复读惩罚与按 `think_hz` 校准免疫循环阈值。
