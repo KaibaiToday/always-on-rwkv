@@ -39,7 +39,8 @@
 - [x] `train/rewards.py` & `consolidate_l3.py`：分类型可验证奖励与 L3 回归否决护栏
 - [x] `train/sft_trainer.py`、`grpo_trainer.py`、`raft_loop.py` & `curriculum.py`：S1–S5 离线干跑与课程编排器
 - [x] `eval/library.py`、`ablation.py`、`drift_probe.py`、`thresholds.py` & `scripts/cloud_*.py`：50 场景库、消融、漂移探针、§10.4 门禁与云端启动脚本（`--dry-run` 已验证）
-- [ ] `CudaTorchWorker`：云端 GPU 全功能运行，完成 S0 零训练 1h→24h 基线
-- [ ] T1–T5 数据流水线 + S1/S2 LoRA SFT + S4 GRPO + S5 RAFT 云端实跑
-- [ ] O4 决策点评估（记忆层 ≥ 85% 则止步 L1/L2，否则推进 O5 夜间 LoRA 巩固）
-- [ ] 时间感因果对齐（`<env>` t/dt/idle）与 `<env>`/`<input>` 严格区分专项语料合成（含 System Prompt 语义显式化）+ 云端增量微调
+- [x] `CudaTorchWorker`（`HFRwkv7Worker`）：云端 GPU 实跑 S0 零训练 1h→24h 加速基线（`s0_baseline_eval.json`）
+- [x] 时间感因果对齐（`<env>` t/dt/idle）与 `<env>`/`<input>` 严格区分专项语料合成（`datasets/temporal_v2/`，含 System Prompt 语义显式化）+ 云端 T4 增量 LoRA 微调
+- [x] S4 GRPO + S5 RAFT 实模闭环云端实跑（`scripts/cloud_grpo_rollout.py --live-model`，`s4_s5_lora_eval.json` 5/5 `pass_rate = 1.0`）
+- [x] O4 决策点首次实模评估（`o4_gate_eval.json`：`o4_memory_score = 0.625 < 0.85` → `PROCEED_O5_L3`）
+- [ ] 修复 `<think>` 后惯性吐 `<tool>` 沉默问题 + 全量 `mixed_s3_train.jsonl` 本地 4060 / 云端 L4 复训，冲刺 §10.4 上线门禁与 O5 夜间 LoRA 巩固
