@@ -283,6 +283,8 @@ def should_stop_generation(decoded_text: str, *, post_think_grace_chars: int = 1
         after = decoded_text.split(TAG_THINK_CLOSE, 1)[1]
         if TAG_TOOL_OPEN in after or TAG_MEMO_OPEN in after:
             return False, "in_atomic"
+        if "\n\n" in after:
+            return True, "silent_after_think"
         stripped = after.lstrip()
         if stripped and not (TAG_TOOL_OPEN.startswith(stripped) or TAG_MEMO_OPEN.startswith(stripped)):
             return True, "silent_after_think"

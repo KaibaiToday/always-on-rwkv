@@ -74,6 +74,8 @@ def test_should_stop_generation_handles_silent_and_atomic_paths() -> None:
     assert should_stop_generation("固化。</think><memo>目标: x</memo>") == (True, "memo_closed")
     assert should_stop_generation("只观察不说话。") == (False, "continue")
     assert should_stop_generation("思考中。</think><tool>未完") == (False, "in_atomic")
+    assert should_stop_generation("思考。</think>\n<tool>回复") == (False, "in_atomic")
+    assert should_stop_generation("思考。</think>\n\n") == (True, "silent_after_think")
     assert should_stop_generation("思考中。</think><to") == (False, "continue")
     assert should_stop_generation("保持沉默。</think>\n继续自言自语") == (True, "silent_after_think")
     assert should_stop_generation("保持沉默。</think>" + (" " * 10)) == (True, "silent_after_think")

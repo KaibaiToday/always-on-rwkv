@@ -478,6 +478,10 @@ class HFModelGRPORaftBackend:
         for sample, adv in zip(samples, advantages):
             if abs(adv) < 1e-4:
                 continue
+            if adv > 0.0 and not sample.candidate.outcome.tags_valid:
+                continue
+            if adv < 0.0 and not sample.penalize_tool_only:
+                continue
             ids: list[int] = []
             mask: list[int] = []
             for seg in sample.candidate.segments:
@@ -505,7 +509,7 @@ class HFModelGRPORaftBackend:
                     pos_updates += 1
                 else:
                     ul = compute_unlikelihood_loss_torch(shift_logits, shift_targets, torch)
-                    loss = ul * min(0.5, abs(float(adv)) * 0.35) / max(1, len(samples))
+                    loss = ul * min(0.25, abs(float(adv)) * 0.2) / max(1, len(samples))
                     neg_updates += 1
             self._scaler.scale(loss).backward()
 
