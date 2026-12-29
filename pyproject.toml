@@ -35,6 +35,15 @@ cloud-gpu = [
     "trl>=0.12",
     "accelerate>=1.0",
 ]
+local-cuda = [
+    "torch>=2.4",
+    "transformers>=4.46",
+    "safetensors>=0.4",
+    "peft>=0.13",
+    "accelerate>=1.0",
+    "huggingface_hub>=0.25",
+    "einops>=0.8",
+]
 
 [tool.setuptools.packages.find]
 include = ["always_on*"]

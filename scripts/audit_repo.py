@@ -70,17 +70,18 @@ def run_audit(root: Path = ROOT) -> AuditReport:
 
     # Config validation
     configs_ok = 0
-    for cfg_name in ("local_dev.yaml", "cloud_gpu.yaml"):
+    for cfg_name in ("local_dev.yaml", "local_cuda.yaml", "cloud_gpu.yaml"):
         try:
             load_config(root / "configs" / cfg_name)
             configs_ok += 1
         except Exception as exc:
             errors.append(f"config validation failed for {cfg_name}: {exc}")
-    try:
-        load_train_config(root / "configs" / "train_lora_a100.yaml")
-        configs_ok += 1
-    except Exception as exc:
-        errors.append(f"train config validation failed: {exc}")
+    for train_cfg_name in ("train_lora_a100.yaml", "train_lora_4060.yaml"):
+        try:
+            load_train_config(root / "configs" / train_cfg_name)
+            configs_ok += 1
+        except Exception as exc:
+            errors.append(f"train config validation failed for {train_cfg_name}: {exc}")
 
     # worklog/INDEX.md line budget (<= 30 lines per AGENTS.md)
     index_path = root / "worklog" / "INDEX.md"

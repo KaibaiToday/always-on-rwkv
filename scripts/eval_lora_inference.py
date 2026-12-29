@@ -10,14 +10,11 @@ from typing import Any, Sequence
 from always_on.core.assembler import StreamAssembler, Tokenizer
 from always_on.core.protocol import FORBIDDEN_PHRASES, EnvEvent, InputEvent
 from always_on.core.rwkv_tokenizer import RwkvWorldTokenizer
+from always_on.runtime.cuda_env import prepare_fla_rwkv7_for_device
 from always_on.runtime.hf_worker import ForbiddenPhraseLogitsFilter
 from always_on.runtime.parser import StreamParser
 from always_on.train.cloud_runner import load_train_config
-from always_on.train.lora_sft import (
-    install_t4_rwkv7_fallback,
-    parse_lora_sft_config,
-    should_use_fused_recurrent,
-)
+from always_on.train.lora_sft import parse_lora_sft_config
 
 DEFAULT_EVAL_SUITE: tuple[tuple[str, str, str], ...] = (
     ("reminder", "今天下午三点提醒我开会", "先记下三点开会</think><tool>好的，今天下午三点我会提醒你开会。</tool>"),
@@ -146,13 +143,7 @@ def _load_eval_model(
         trust_remote_code=True,
     )
     if device == "cuda":
-        props = torch.cuda.get_device_properties(0)
-        major = getattr(props, "major", None)
-        smem = getattr(props, "shared_memory_per_block_optin", None) or getattr(
-            props, "shared_memory_per_block", None
-        )
-        if should_use_fused_recurrent(compute_capability_major=major, shared_mem_bytes=smem):
-            install_t4_rwkv7_fallback(torch)
+        prepare_fla_rwkv7_for_device(base_model, torch, device)
 
     model: Any = base_model
     used_adapter: str | None = None

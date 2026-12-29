@@ -20,13 +20,13 @@
 
 ## 2. 本机环境约束（务必遵守）
 
-* **硬件**：Windows 64-bit，12 逻辑核 CPU，**15.9 GB 总内存（可用约 7 GB）**。
-* **GPU**：**无 NVIDIA / CUDA**（无 `nvcuda.dll` / `nvidia-smi`），支持 **Vulkan / DX12**。
-* **Python 环境**：统一使用根目录 `.ai00-venv`（Python 3.12）与 `uv`，**不要**使用 `assets/scripts/.venv`（Python 3.15）。
+* **硬件**：Windows 64-bit，16 逻辑核 CPU，**15.9 GB 总内存**。
+* **GPU**：**NVIDIA GeForce RTX 4060 Laptop GPU（8 GB VRAM，SM 8.9，原生支持 `bf16`，Driver 621.47 / CUDA 13.5 UMD）**，同时支持 Vulkan / DX12。
+* **Python 环境**：统一使用根目录 `.ai00-venv`（Python 3.12，`torch 2.11.0+cu128` + `flash-linear-attention 0.6.2` + `triton-windows 3.9.0.post30`）与 `uv`，**不要**使用 `assets/scripts/.venv`（Python 3.15）。
 * **核心策略**：
-  * 本地绝不强行安装 CUDA 版 PyTorch，也不在本机跑长程 CPU 推理或大内存快照（`state.ring_size` 本地配置上限 `8–16`）。
-  * 所有核心业务模块（`core/`、`perception/`、`expression/`、`memory/`、`immunity/`、`sim/`、`eval/`）必须**与推理后端解耦**，通过 `ModelWorker` 抽象接口在本地用 `MockWorker` 完整开发和测试。
-  * 本地真实模型联调优先用 `Ai00HttpWorker`（对接 `ai00-server.exe` Vulkan/DX12）；全功能 `CudaTorchWorker`（含 NLL + 1Hz fp32 state 快照）与训练/24h 长程跑在云端 GPU。
+  * 本地 8 GB 显存与 16 GB 主机内存仍需受控：本地运行时配置使用 `configs/local_cuda.yaml`（`state.ring_size: 16`），轻量本地 LoRA SFT 使用 `configs/train_lora_4060.yaml`（`bf16` + gradient checkpointing + `max_length: 1024–2048`）；环境探针命令为 `.ai00-venv\Scripts\python.exe -m scripts.check_cuda_env --smoke-gpu`。
+  * 所有核心业务模块（`core/`、`perception/`、`expression/`、`memory/`、`immunity/`、`sim/`、`eval/`）继续保持**与推理后端解耦**，日常单测与 CI 仍通过 `ModelWorker` 抽象接口与 `MockWorker` 快速完成。
+  * 本地真实模型推理可用 `HFRwkv7Worker`（`cuda_torch`）或 `Ai00HttpWorker`（Vulkan/DX12）；大规模长序列训练与 24h 长程基准跑在云端 L4/A100 GPU。
 
 ---
 

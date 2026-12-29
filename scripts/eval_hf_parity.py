@@ -10,6 +10,7 @@ from typing import Any, Sequence
 import numpy as np
 
 from always_on.core.rwkv_tokenizer import RwkvWorldTokenizer
+from always_on.runtime.cuda_env import prepare_fla_rwkv7_for_device
 from always_on.runtime.hf_worker import check_prefill_eager_parity
 from always_on.train.cloud_runner import load_train_config
 from always_on.train.lora_sft import parse_lora_sft_config
@@ -66,6 +67,8 @@ def run_hf_parity_check(
         torch_dtype=dtype,
         trust_remote_code=True,
     )
+    if device == "cuda":
+        prepare_fla_rwkv7_for_device(model, torch, device)
     model.to(device)
     model.eval()
 

@@ -85,9 +85,44 @@ def build_runtime(
             tokenizer=tok,
         )
         tok_sha = "rwkv-world"
+    elif backend in ("cuda_torch", "cpu_torch"):
+        from always_on.runtime.hf_loader import check_hf_repo, load_hf_hub_worker, load_hf_worker
+
+        target_device = "cuda" if backend == "cuda_torch" else "cpu"
+        dtype = str(w_cfg.get("dtype", "bf16"))
+        repo_files = w_cfg.get("repo_files")
+        model_path = w_cfg.get("model_path")
+        if (
+            repo_files is not None
+            and model_path is not None
+            and check_hf_repo(repo_files).ready
+            and Path(model_path).exists()
+        ):
+            worker = load_hf_worker(
+                hf_dir=repo_files,
+                weights_path=model_path,
+                device=target_device,
+                dtype=dtype,
+            )
+            weight_sha = worker.weight_sha
+            tok_sha = worker.tokenizer_sha
+        elif w_cfg.get("base_id"):
+            worker = load_hf_hub_worker(
+                model_id=str(w_cfg["base_id"]),
+                tokenizer=tok,
+                device=target_device,
+                dtype=dtype,
+                adapter_dir=w_cfg.get("adapter_dir"),
+            )
+            weight_sha = worker.weight_sha
+            tok_sha = worker.tokenizer_sha
+        else:
+            raise FileNotFoundError(
+                f"Backend {backend!r} requires either valid local repo_files+model_path or worker.base_id"
+            )
     else:
         raise ValueError(
-            f"Unsupported local backend {backend!r} in build_runtime(); use 'mock' or 'ai00_http'"
+            f"Unsupported backend {backend!r} in build_runtime(); use 'mock', 'ai00_http', 'cuda_torch', or 'cpu_torch'"
         )
 
     asm = StreamAssembler(

@@ -98,6 +98,62 @@ def load_hf_worker(
     )
 
 
+def load_hf_hub_worker(
+    *,
+    model_id: str,
+    tokenizer: Any,
+    device: str = "cuda",
+    dtype: str = "bf16",
+    adapter_dir: str | Path | None = None,
+) -> Any:
+    """Load an HF Hub / FLA RWKV-7 model (+ optional LoRA adapter) into HFRwkv7Worker."""
+    import torch  # type: ignore[import-not-found]
+    from transformers import AutoModelForCausalLM  # type: ignore[import-not-found]
+
+    from always_on.runtime.cuda_env import prepare_fla_rwkv7_for_device
+    from always_on.runtime.hf_worker import HFRwkv7Worker
+
+    try:
+        import fla  # type: ignore[import-not-found]  # noqa: F401
+    except ImportError:
+        pass
+
+    resolved_device = "cuda" if (device == "cuda" and torch.cuda.is_available()) else "cpu"
+    if dtype == "bf16":
+        torch_dtype = torch.bfloat16
+    elif dtype == "fp16":
+        torch_dtype = torch.float16
+    else:
+        torch_dtype = torch.float32
+
+    base_model = AutoModelForCausalLM.from_pretrained(
+        model_id,
+        torch_dtype=torch_dtype,
+        trust_remote_code=True,
+    )
+    if resolved_device == "cuda":
+        prepare_fla_rwkv7_for_device(base_model, torch, resolved_device)
+
+    model: Any = base_model
+    adapter_sha = ""
+    if adapter_dir is not None and str(adapter_dir).strip() and Path(adapter_dir).exists():
+        from peft import PeftModel  # type: ignore[import-not-found]
+
+        model = PeftModel.from_pretrained(base_model, str(adapter_dir))
+        adapter_sha = Path(adapter_dir).name
+
+    model.to(resolved_device)
+    model.eval()
+    return HFRwkv7Worker(
+        model=model,
+        tokenizer=tokenizer,
+        device=resolved_device,
+        weight_sha=model_id,
+        adapter_sha=adapter_sha,
+        tokenizer_sha="rwkv-world",
+    )
+
+
 def run_worker_nll_parity(
     worker: ModelWorker,
     token_ids: Sequence[int],

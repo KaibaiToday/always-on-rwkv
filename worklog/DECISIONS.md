@@ -41,3 +41,9 @@
   1. 在线常驻 Demo（`always_on/runtime/live_demo.py` / `scripts/serve_gradio_demo.py`）默认禁用 `<recall>` 检索（保留 `--enable-recall` 开关供后续实验）。
   2. “外挂海马体”方案留待全参数或大规模端到端训练阶段再重评估与启用。
   3. 下一阶段优先合成 `<env>` 时间感因果对齐（`t` / `dt` / `idle`）与 `<env>` / `<input>` 严格区分专项语料并做云端增量微调（已列入 `ROADMAP.md`）。
+
+## D008 · 本机 Windows RTX 4060 8GB CUDA 环境原生适配与 Triton 实测（2026-12-29）
+* **硬件与驱动**：本机配备 `NVIDIA GeForce RTX 4060 Laptop GPU`（8 GB VRAM，SM 8.9，原生 `bf16`，Driver 621.47 / CUDA 13.5 UMD）。
+* **Python 与依赖栈**：通过 `uv` 创建 Python 3.12.16 `.ai00-venv`，安装 `torch==2.11.0+cu128`、`transformers==5.27.1`、`peft==0.22.0`、`trl==1.20.0`、`flash-linear-attention==0.6.2`、`triton-windows==3.9.0.post30`、`gradio==6.34.0`。
+* **配置与运行时适配**：新增 `configs/local_cuda.yaml`（`cuda_torch`、`ring_size: 16`）、`configs/train_lora_4060.yaml`（`bf16`、`r=8`、`max_length=1024/2048`）、`RTX4060` GPU profile、`always_on/runtime/cuda_env.py`（自动探针与 Triton/PyTorch 回退守护）、`scripts/check_cuda_env.py`，并将 `cuda_torch`/`cpu_torch` 接入 `hf_loader.py` 与 `app.py`。
+* **实测结果**（`.ai00-venv\Scripts\python.exe -m scripts.check_cuda_env --smoke-gpu`）：`passed: true`、`backend_mode: triton_native`、`triton_cuda_ok: true`、`triton_status: ok`、`bf16_matmul_ms: 166.085`、`vram_allocated_mb: 275.18`、`rwkv7_smoke_passed: true`（包含 2 层 `RWKV7ForCausalLM` CUDA `bf16` 前向/反向与 `HFRwkv7Worker` `prefill`/`step`/`snapshot`/`restore` 闭环）。

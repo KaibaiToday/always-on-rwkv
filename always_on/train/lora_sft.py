@@ -74,6 +74,13 @@ def select_gpu_profile(
         return GPUProfile("A100", "configs/train_lora_a100.yaml", batch_size=2, grad_accum_steps=4)
     if "L4" in upper or (vram_gb is not None and vram_gb >= 20.0):
         return GPUProfile("L4", "configs/train_lora_l4.yaml", batch_size=1, grad_accum_steps=4)
+    if (
+        "4060" in upper
+        or "4050" in upper
+        or "3060" in upper
+        or (vram_gb is not None and vram_gb < 14.0)
+    ):
+        return GPUProfile("RTX4060", "configs/train_lora_4060.yaml", batch_size=1, grad_accum_steps=8)
     return GPUProfile("T4", "configs/train_lora_t4.yaml", batch_size=1, grad_accum_steps=8)
 
 
@@ -464,20 +471,11 @@ class _TorchPeftSFTBackend:
             trust_remote_code=True,
         )
         if device == "cuda":
-            props = torch.cuda.get_device_properties(0)
-            major = getattr(props, "major", None)
-            smem = getattr(props, "shared_memory_per_block_optin", None) or getattr(
-                props, "shared_memory_per_block", None
-            )
-            if should_use_fused_recurrent(compute_capability_major=major, shared_mem_bytes=smem):
-                switched = apply_fla_low_smem_mode(base_model)
-                patched_kernels = patch_fla_triton_configs_for_low_smem()
-                fallback_name = install_t4_rwkv7_fallback(torch)
-                print(
-                    f"[lora_sft] Low shared-memory GPU (SM {major}, smem={smem}B): "
-                    f"switched {switched} RWKV7 layers, patched {patched_kernels} Triton tuners, "
-                    f"installed {fallback_name}"
-                )
+            from always_on.runtime.cuda_env import prepare_fla_rwkv7_for_device
+
+            mode = prepare_fla_rwkv7_for_device(base_model, torch, device)
+            if mode != "triton_native":
+                print(f"[lora_sft] Prepared FLA RWKV-7 CUDA backend: {mode}")
 
         if sft_cfg.gradient_checkpointing:
             if hasattr(base_model, "gradient_checkpointing_enable"):

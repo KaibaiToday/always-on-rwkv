@@ -1,0 +1,67 @@
+# Local RTX 4060 8GB CUDA runtime config (16GB host RAM, native bf16)
+worker:
+  backend: cuda_torch
+  base_id: fla-hub/rwkv7-1.5B-world
+  model_path: assets/models/model.safetensors
+  repo_files: hf_cache/RWKV7-1.5B/
+  dtype: bf16
+  state_dtype: fp32
+  adapter_dir: null
+  dual_instance: false
+
+sampling:
+  temperature: 0.9
+  top_p: 0.6
+  repetition_penalty: 1.08
+  forbidden: ["<env", "<input", "<recall", "<tool_result", "<abort"]
+  forbidden_in_tool: ["<tool"]
+
+rhythm:
+  think_hz: 12
+  think_hz_idle: 3
+  env_period_s: 1.0
+  consolidate_tokens: 16000
+  consolidate_minutes: 15
+
+interrupt:
+  max_tool_tokens: 512
+  min_source_interval_ms: 300
+  max_interrupts_per_200ms: 1
+
+output:
+  min_interval_s: 2
+  max_per_minute: 12
+  max_chars: 800
+  dedup_similarity: 0.9
+  dedup_window: 5
+
+surprise:
+  baseline_window: 512
+  write_gate_z: 2.0
+  danger_z: 4.0
+  correction_bonus: 3.0
+
+recall:
+  backend: bm25
+  k: 3
+  budget_tokens: 256
+  max_item_tokens: 128
+  max_per_hour: 120
+  triggers: [user_input, every_5_consolidations, after_rollback]
+
+gate:
+  correction_keywords: ["不对", "错了", "不是这样", "应该是", "别这样", "重来"]
+  preference_keywords: ["记住", "以后", "我喜欢", "别再"]
+  repeat_similarity: 0.8
+  candidates_log: logs/candidates.jsonl
+
+state:
+  snapshot_hz: 1
+  ring_size: 16                          # Safe for 16GB local host RAM (~208MB)
+  disk_checkpoints: 200
+
+immunity:
+  rep4_warn: 0.15
+  rep4_danger: 0.30
+  think_leak_warn: 0.05
+  state_norm_drift_warn: 0.30

@@ -1,0 +1,42 @@
+# Local RTX 4060 8GB S1-S4 Training Config (Ada Lovelace, native bf16 + conservative seq_len)
+model:
+  base_id: fla-hub/rwkv7-1.5B-world
+  dtype: bf16
+  state_dtype: fp32
+
+lora:
+  enabled: true
+  r: 8
+  alpha: 16
+  dropout: 0.05
+  target_modules: ["receptance", "key", "value", "output"]
+
+training:
+  packing: bfd
+  wrapped_packing: false       # Must remain false to preserve recurrent state boundaries
+  assistant_only_loss: true
+  gradient_checkpointing: true
+  learning_rate: 1.0e-4
+  warmup_ratio: 0.03
+  lr_scheduler: cosine
+  save_steps: 50
+  resume_from_checkpoint: auto
+
+curriculum:
+  S1:
+    max_length: 1024
+    tasks: ["T1"]
+    epochs: 1
+  S2:
+    max_length: 2048
+    tasks: ["T2", "T3", "T5"]
+    epochs: 1
+  S3:
+    max_length: 2048
+    tasks: ["T1", "T2", "T3", "T4", "T5"]
+    epochs: 1
+  S4:
+    algorithm: grpo
+    max_length: 2048
+    kl_coef: 0.02
+    rollout_batch: 4

@@ -17,14 +17,11 @@ from always_on.core.protocol import (
 )
 from always_on.memory.log import EpisodicLog
 from always_on.memory.recall import RecallEngine
+from always_on.runtime.cuda_env import prepare_fla_rwkv7_for_device
 from always_on.runtime.hf_worker import ForbiddenPhraseLogitsFilter
 from always_on.runtime.parser import StreamParser
 from always_on.train.cloud_runner import load_train_config
-from always_on.train.lora_sft import (
-    install_t4_rwkv7_fallback,
-    parse_lora_sft_config,
-    should_use_fused_recurrent,
-)
+from always_on.train.lora_sft import parse_lora_sft_config
 
 GenerateFn = Callable[[list[int], int, float, float], list[int]]
 StreamGenerateFn = Callable[[list[int], int, float, float], Iterator[int]]
@@ -388,13 +385,7 @@ def _load_hf_demo_model(
         trust_remote_code=True,
     )
     if device == "cuda":
-        props = torch.cuda.get_device_properties(0)
-        major = getattr(props, "major", None)
-        smem = getattr(props, "shared_memory_per_block_optin", None) or getattr(
-            props, "shared_memory_per_block", None
-        )
-        if should_use_fused_recurrent(compute_capability_major=major, shared_mem_bytes=smem):
-            install_t4_rwkv7_fallback(torch)
+        prepare_fla_rwkv7_for_device(base_model, torch, device)
 
     model: Any = base_model
     used_adapter: str | None = None

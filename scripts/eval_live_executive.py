@@ -17,17 +17,14 @@ from always_on.memory import Consolidator, EpisodicLog, MemoStore, RecallEngine,
 from always_on.perception.adapters import EnvAggregator, TextAdapter
 from always_on.runtime.budget import BudgetController
 from always_on.runtime.bus import InputBus
+from always_on.runtime.cuda_env import prepare_fla_rwkv7_for_device
 from always_on.runtime.executive import Executive
 from always_on.runtime.hf_worker import HFRwkv7Worker
 from always_on.runtime.parser import StreamParser
 from always_on.runtime.surprise import SurpriseGate
 from always_on.runtime.worker import MockWorker, ModelWorker, SamplingConfig
 from always_on.train.cloud_runner import load_train_config
-from always_on.train.lora_sft import (
-    install_t4_rwkv7_fallback,
-    parse_lora_sft_config,
-    should_use_fused_recurrent,
-)
+from always_on.train.lora_sft import parse_lora_sft_config
 
 
 def run_live_executive_eval(
@@ -79,13 +76,7 @@ def run_live_executive_eval(
             trust_remote_code=True,
         )
         if device == "cuda":
-            props = torch.cuda.get_device_properties(0)
-            major = getattr(props, "major", None)
-            smem = getattr(props, "shared_memory_per_block_optin", None) or getattr(
-                props, "shared_memory_per_block", None
-            )
-            if should_use_fused_recurrent(compute_capability_major=major, shared_mem_bytes=smem):
-                install_t4_rwkv7_fallback(torch)
+            prepare_fla_rwkv7_for_device(base_model, torch, device)
 
         model: Any = base_model
         adapter_sha = ""
