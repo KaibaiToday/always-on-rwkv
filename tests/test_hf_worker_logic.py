@@ -76,3 +76,11 @@ def test_forbidden_phrase_logits_filter_65k_fast_path_and_exactness() -> None:
     res_en = flt.blocked_token_ids("<e", in_tool=False)
     assert vocab.index("nv") in res_en
     assert vocab.index("e") not in res_en
+
+    # Fast-path blocked_extra_token_ids matches blocked_token_ids minus always-blocked base set
+    assert flt.blocked_extra_token_ids("普通中文输出", in_tool=False) == []
+    extra_en = flt.blocked_extra_token_ids("<e", in_tool=False)
+    assert vocab.index("nv") in extra_en
+    assert vocab.index("<env") not in extra_en
+    base_normal = set(flt._always_blocked_normal)
+    assert sorted(base_normal | set(extra_en)) == res_en

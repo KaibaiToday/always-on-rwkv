@@ -89,3 +89,39 @@ def test_always_on_live_runtime_autonomous_ticks_and_preemption(tmp_path: Path) 
 def test_serve_gradio_demo_always_on_dry_run() -> None:
     rc = serve_gradio_demo.main(["--vocab-path", str(VOCAB), "--mode", "always-on", "--dry-run"])
     assert rc == 0
+
+
+def test_live_runtime_unthrottled_active_and_tool_vs_idle_cadence(tmp_path: Path) -> None:
+    tok = RwkvWorldTokenizer(VOCAB)
+    # Long <think> followed by <tool>
+    scripted = tok.encode("思考中。" * 20 + "</think><tool>测试全速工具输出。</tool>")
+    worker = MockWorker(scripted_tokens=scripted)
+
+    rt = AlwaysOnLiveRuntime(
+        worker=worker,
+        tokenizer=tok,
+        log_dir=tmp_path,
+        env_period_s=60.0,
+        snapshot_period_s=30.0,
+        step_sleep_s=0.002,
+        adaptive_cadence=True,
+        think_hz=12.0,
+        think_hz_idle=2.5,
+        idle_threshold_s=20.0,
+    )
+    rt.boot()
+    # Active right after boot: status reports 全速活跃
+    snap_active = rt.ui_snapshot()
+    assert "节律=全速活跃" in snap_active["status_str"]
+
+    # Force idle state by pushing last_input_ts back > idle_threshold_s
+    rt.env_agg.last_input_ts = time.time() - 30.0
+    snap_idle = rt.ui_snapshot()
+    assert "节律=低功耗独白 2.5Hz" in snap_idle["status_str"]
+
+    # Inside <tool> atomic segment even when idle, cadence switches back to 全速活跃
+    for tid in tok.encode("</think><tool>正在输出"):
+        rt.parser.push(tid)
+    assert rt.parser.in_atomic_segment() is True
+    snap_tool = rt.ui_snapshot()
+    assert "节律=全速活跃" in snap_tool["status_str"]

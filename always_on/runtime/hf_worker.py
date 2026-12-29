@@ -88,6 +88,29 @@ class ForbiddenPhraseLogitsFilter:
                     bad_set.add(tid)
         return sorted(bad_set)
 
+    def blocked_extra_token_ids(self, recent_text: str, *, in_tool: bool = False) -> list[int]:
+        """Return only suffix-completing token IDs beyond the always-blocked base set."""
+        blocked_suffixes = self._mask.blocked_prefixes(recent_text, in_tool=in_tool)
+        if not blocked_suffixes:
+            return []
+
+        base = set(self._always_blocked_in_tool if in_tool else self._always_blocked_normal)
+        extra: set[int] = set()
+        checked_chars: set[str] = set()
+        for sfx in blocked_suffixes:
+            if not sfx:
+                continue
+            ch = sfx[0]
+            if ch in checked_chars:
+                continue
+            checked_chars.add(ch)
+            for tid, tok_str in self._by_first_char.get(ch, ()):
+                if tid not in base and tid not in extra and not self._mask.is_token_allowed(
+                    recent_text, tok_str, in_tool=in_tool
+                ):
+                    extra.add(tid)
+        return sorted(extra)
+
     def apply_numpy(
         self,
         logits: np.ndarray,
@@ -188,7 +211,7 @@ def _move_kv_cache(obj: Any, device: str, dtype: Any | None = None) -> Any:
 @dataclass
 class _HFState:
     past_key_values: Any = None
-    last_logits: np.ndarray | None = None
+    last_logits: Any = None
     recent_text: str = ""
     recent_tokens: list[int] | None = None
     in_tool: bool = False
@@ -223,6 +246,10 @@ class HFRwkv7Worker(ModelWorker):
             vocab_decode_fn=lambda tid: self.tokenizer.decode([tid]) if tid < tok_vocab else "",
             vocab_size=vocab_size,
         )
+        normal_ids = [tid for tid in self.logits_filter._always_blocked_normal if 0 <= tid < model_vocab]
+        in_tool_ids = [tid for tid in self.logits_filter._always_blocked_in_tool if 0 <= tid < model_vocab]
+        self._base_blocked_normal_t = self.torch.tensor(normal_ids, dtype=self.torch.long, device=self.device)
+        self._base_blocked_in_tool_t = self.torch.tensor(in_tool_ids, dtype=self.torch.long, device=self.device)
 
     @property
     def capabilities(self) -> WorkerCapabilities:
@@ -250,8 +277,17 @@ class HFRwkv7Worker(ModelWorker):
         inp = torch.tensor([list(token_ids)], dtype=torch.long, device=self.device)
         with torch.inference_mode():
             out = self.model(input_ids=inp, past_key_values=state.past_key_values, use_cache=True)
-        logits_np = out.logits[0].detach().float().cpu().numpy()
-        mean_nll, per_tok = compute_content_span_nll(logits_np, token_ids, content_span=content_span)
+            logits_seq = out.logits[0].detach().float()
+            per_tok_t = torch.nn.functional.cross_entropy(logits_seq, inp[0], reduction="none")
+            per_tok = [float(x) for x in per_tok_t.cpu().tolist()]
+            last_logits = logits_seq[-1].clone()
+        n = len(token_ids)
+        if content_span is not None:
+            s, e = content_span
+            target = per_tok[max(0, s) : min(n, e)]
+        else:
+            target = per_tok
+        mean_nll = sum(target) / len(target) if target else 0.0
 
         added_text = self.tokenizer.decode(list(token_ids))
         new_recent = (state.recent_text + added_text)[-64:]
@@ -259,7 +295,7 @@ class HFRwkv7Worker(ModelWorker):
         in_tool = "<tool>" in new_recent and "</tool>" not in new_recent.split("<tool>")[-1]
         new_state = _HFState(
             past_key_values=out.past_key_values,
-            last_logits=logits_np[-1],
+            last_logits=last_logits,
             recent_text=new_recent,
             recent_tokens=new_hist,
             in_tool=in_tool,
@@ -277,51 +313,64 @@ class HFRwkv7Worker(ModelWorker):
         if state.last_logits is None:
             raise RuntimeError("Cannot call step() before prefill() has initialized logits")
 
-        logits = self.logits_filter.apply_numpy(
-            state.last_logits, state.recent_text, in_tool=state.in_tool
-        )
-        # Repetition penalty
-        if sampling.repetition_penalty != 1.0 and state.recent_tokens:
-            for tid in set(state.recent_tokens):
-                if logits[tid] > 0:
-                    logits[tid] /= sampling.repetition_penalty
-                else:
-                    logits[tid] *= sampling.repetition_penalty
-
-        # Temperature + top_p sampling in float64 with safe fallback
-        temp = max(1e-5, sampling.temperature)
-        scaled = logits.astype(np.float64) / temp
-        finite_mask = np.isfinite(scaled)
-        if not np.any(finite_mask):
-            next_id = int(np.argmax(state.last_logits))
-        else:
-            scaled = np.where(finite_mask, scaled, -np.inf)
-            scaled -= np.max(scaled[finite_mask])
-            probs = np.exp(scaled)
-            probs = np.where(np.isfinite(probs), probs, 0.0)
-            total = float(np.sum(probs))
-            if total <= 0.0 or not np.isfinite(total):
-                next_id = int(np.argmax(logits))
-            else:
-                probs /= total
-                if 0.0 < sampling.top_p < 1.0:
-                    sorted_idx = np.argsort(probs)[::-1]
-                    cum = np.cumsum(probs[sorted_idx])
-                    cutoff = int(np.searchsorted(cum, sampling.top_p, side="right")) + 1
-                    keep = sorted_idx[:cutoff]
-                    filtered = np.zeros_like(probs)
-                    filtered[keep] = probs[keep]
-                    f_sum = float(np.sum(filtered))
-                    if f_sum > 0.0 and np.isfinite(f_sum):
-                        probs = filtered / f_sum
-                probs /= float(np.sum(probs))
-                next_id = int(np.random.choice(len(probs), p=probs))
-
         torch = self.torch
-        inp = torch.tensor([[next_id]], dtype=torch.long, device=self.device)
         with torch.inference_mode():
-            out = self.model(input_ids=inp, past_key_values=state.past_key_values, use_cache=True)
-        next_logits = out.logits[0, -1].detach().float().cpu().numpy()
+            if isinstance(state.last_logits, torch.Tensor):
+                raw = state.last_logits.to(device=self.device, dtype=torch.float32)
+            else:
+                raw = torch.as_tensor(state.last_logits, dtype=torch.float32, device=self.device)
+            logits = raw.clone()
+            vocab_len = logits.shape[-1]
+
+            # I3 forbidden-phrase masking on GPU
+            base_t = self._base_blocked_in_tool_t if state.in_tool else self._base_blocked_normal_t
+            if base_t.numel() > 0:
+                logits.index_fill_(0, base_t, float("-inf"))
+            extra_ids = self.logits_filter.blocked_extra_token_ids(state.recent_text, in_tool=state.in_tool)
+            if extra_ids:
+                valid_extra = [tid for tid in extra_ids if 0 <= tid < vocab_len]
+                if valid_extra:
+                    extra_t = torch.tensor(valid_extra, dtype=torch.long, device=self.device)
+                    logits.index_fill_(0, extra_t, float("-inf"))
+
+            # Repetition penalty on GPU
+            if sampling.repetition_penalty != 1.0 and state.recent_tokens:
+                uniq_recent = [tid for tid in set(state.recent_tokens) if 0 <= tid < vocab_len]
+                if uniq_recent:
+                    rep_idx = torch.tensor(uniq_recent, dtype=torch.long, device=self.device)
+                    vals = logits.index_select(0, rep_idx)
+                    pen = float(sampling.repetition_penalty)
+                    penalized = torch.where(vals > 0, vals / pen, vals * pen)
+                    logits.index_copy_(0, rep_idx, penalized)
+
+            # Temperature + top_p nucleus sampling on GPU (no full-vocab CPU copy)
+            temp = max(1e-5, float(sampling.temperature))
+            scaled = logits / temp
+            has_finite = torch.isfinite(scaled).any()
+            safe_scaled = torch.where(has_finite, scaled, raw.float())
+            safe_scaled = torch.nan_to_num(safe_scaled, nan=float("-inf"), posinf=1e4, neginf=float("-inf"))
+            probs = torch.nan_to_num(torch.softmax(safe_scaled, dim=-1), nan=0.0, posinf=0.0, neginf=0.0)
+
+            if 0.0 < sampling.top_p < 1.0:
+                sorted_probs, sorted_idx = torch.sort(probs, descending=True)
+                cum_probs = torch.cumsum(sorted_probs, dim=-1)
+                remove_mask = (cum_probs - sorted_probs) >= float(sampling.top_p)
+                remove_mask[0] = False
+                sorted_probs = sorted_probs.masked_fill(remove_mask, 0.0)
+                sorted_probs[0] = sorted_probs[0].clamp_min(1e-12)
+                sampled_pos = torch.multinomial(sorted_probs, num_samples=1)
+                next_tok_t = sorted_idx[sampled_pos].view(1, 1)
+            else:
+                probs = probs.clamp_min(0.0)
+                argmax_idx = torch.argmax(safe_scaled).view(1)
+                probs = probs.scatter_add(
+                    0, argmax_idx, torch.full((1,), 1e-12, device=probs.device, dtype=probs.dtype)
+                )
+                next_tok_t = torch.multinomial(probs, num_samples=1).view(1, 1)
+
+            out = self.model(input_ids=next_tok_t, past_key_values=state.past_key_values, use_cache=True)
+            next_logits = out.logits[0, -1].detach()
+            next_id = int(next_tok_t.item())
 
         tok_text = self.tokenizer.decode([next_id])
         new_recent = (state.recent_text + tok_text)[-64:]
@@ -340,9 +389,15 @@ class HFRwkv7Worker(ModelWorker):
     def snapshot(self, state: _HFState) -> StateSnapshot:
         torch = self.torch
         cpu_kv = _move_kv_cache(state.past_key_values, "cpu", dtype=torch.float32)
+        if state.last_logits is None:
+            last_logits_np = None
+        elif isinstance(state.last_logits, torch.Tensor):
+            last_logits_np = state.last_logits.detach().float().cpu().numpy()
+        else:
+            last_logits_np = np.array(state.last_logits, copy=True)
         payload = {
             "past_key_values": cpu_kv,
-            "last_logits": None if state.last_logits is None else np.array(state.last_logits, copy=True),
+            "last_logits": last_logits_np,
             "recent_text": state.recent_text,
             "recent_tokens": list(state.recent_tokens or []),
             "in_tool": state.in_tool,
@@ -356,10 +411,16 @@ class HFRwkv7Worker(ModelWorker):
         )
 
     def restore(self, snapshot: StateSnapshot) -> _HFState:
+        torch = self.torch
         p = snapshot.payload
+        last_logits_t = (
+            None
+            if p["last_logits"] is None
+            else torch.as_tensor(p["last_logits"], dtype=torch.float32, device=self.device).clone()
+        )
         return _HFState(
             past_key_values=_move_kv_cache(p["past_key_values"], self.device),
-            last_logits=None if p["last_logits"] is None else np.array(p["last_logits"], copy=True),
+            last_logits=last_logits_t,
             recent_text=p["recent_text"],
             recent_tokens=list(p["recent_tokens"]),
             in_tool=bool(p["in_tool"]),

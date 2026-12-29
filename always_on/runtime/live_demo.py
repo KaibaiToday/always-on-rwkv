@@ -73,8 +73,8 @@ class AlwaysOnLiveRuntime:
         goal: str = "与用户保持自然对话；记住他关心的事；不确定时诚实说明。",
         system_prompt: str = DEFAULT_SYSTEM_PROMPT,
         env_period_s: float = 15.0,
-        snapshot_period_s: float = 10.0,
-        step_sleep_s: float = 0.02,
+        snapshot_period_s: float = 30.0,
+        step_sleep_s: float = 0.002,
         temperature: float = 0.7,
         top_p: float = 0.8,
         max_tool_tokens: int = 256,
@@ -82,7 +82,7 @@ class AlwaysOnLiveRuntime:
         adaptive_cadence: bool = True,
         think_hz: float = 12.0,
         think_hz_idle: float = 2.5,
-        idle_threshold_s: float = 10.0,
+        idle_threshold_s: float = 20.0,
         allow_abort_injection: bool = False,
     ) -> None:
         self.worker = worker
@@ -284,18 +284,25 @@ class AlwaysOnLiveRuntime:
         while not self._stop_event.is_set():
             did_step = False
             target_hz = self.think_hz
+            in_atomic = False
             t_start = time.perf_counter()
             with self._lock:
                 if self.running and self.executive.booted:
                     try:
                         info = self._step_locked(time.time())
                         target_hz = float(info.get("think_hz", self.think_hz))
+                        in_atomic = self.parser.in_atomic_segment()
                         did_step = True
                     except Exception as exc:  # pragma: no cover - defensive runtime guard
                         self.running = False
                         self._log("ERROR", f"常驻循环异常已暂停: {exc!r}")
             step_elapsed = time.perf_counter() - t_start
-            if did_step and self.adaptive_cadence:
+            if (
+                did_step
+                and self.adaptive_cadence
+                and (not in_atomic)
+                and (target_hz <= self.think_hz_idle + 0.5)
+            ):
                 cadence_sleep = max(self.step_sleep_s, (1.0 / max(0.5, target_hz)) - step_elapsed)
                 if self.env_period_s < 1.0:
                     cadence_sleep = min(cadence_sleep, max(self.step_sleep_s, self.env_period_s / 5.0))
@@ -386,11 +393,16 @@ class AlwaysOnLiveRuntime:
             now_ts = time.time()
             lvl = self.monitor.level(now_ts).name
             cur_hz = self.executive.current_think_hz(now_ts)
-            cadence_tag = "低功耗独白" if cur_hz <= (self.think_hz_idle + 0.5) else "活跃"
+            is_idle_throttled = (
+                self.adaptive_cadence
+                and (not self.parser.in_atomic_segment())
+                and (cur_hz <= self.think_hz_idle + 0.5)
+            )
+            cadence_tag = f"低功耗独白 {cur_hz:.1f}Hz" if is_idle_throttled else "全速活跃"
             state_label = "运行中 (Always-On)" if self.running else "已暂停"
             status_str = (
                 f"{state_label} | step={getattr(self.executive.state, 'step', 0)} | "
-                f"节律={cur_hz:.1f}Hz({cadence_tag}) | speed={tok_s} tok/s | <env>={self.env_ticks} | "
+                f"节律={cadence_tag} | speed={tok_s} tok/s | <env>={self.env_ticks} | "
                 f"抢占={self.preempt_count} | <tool>={self.tool_delivered_count} | "
                 f"免疫={lvl} | 记忆={len(self.episodic_log.all_entries())}"
             )

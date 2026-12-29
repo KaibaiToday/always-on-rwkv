@@ -32,7 +32,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--port", type=int, default=7860)
     parser.add_argument("--mode", choices=["always-on", "turn-based"], default="always-on")
     parser.add_argument("--env-period", type=float, default=15.0)
-    parser.add_argument("--snapshot-period", type=float, default=10.0)
+    parser.add_argument("--snapshot-period", type=float, default=30.0)
     parser.add_argument("--enable-recall", action="store_true")
     parser.add_argument("--base-only", action="store_true")
     parser.add_argument("--share", action="store_true")
@@ -383,7 +383,7 @@ def _launch_always_on_ui(
         temp_slider.change(_on_temp_change, [temp_slider], None)
 
         if hasattr(gr, "Timer"):
-            timer = gr.Timer(1.0)
+            timer = gr.Timer(0.3)
             timer.tick(_snap_tuple, None, refresh_outputs)
 
     demo.launch(server_name=args.host, server_port=args.port, share=args.share)
