@@ -10,6 +10,7 @@ import pytest
 from always_on.core.assembler import StreamAssembler
 from always_on.core.protocol import DEFAULT_SYSTEM_PROMPT
 from always_on.core.rwkv_tokenizer import RwkvWorldTokenizer
+from always_on.immunity.monitor import compute_rep4, compute_think_leak
 from always_on.train.llm_synth import QuotaExhaustedError, is_quota_error
 from always_on.train.synth import validate_trajectory
 from always_on.train.temporal_synth import (
@@ -83,3 +84,6 @@ def test_eval_s0_and_o4_dry_run_and_grpo_dry_run(tmp_path: Path) -> None:
     )
     assert rc_g == 0
     assert json.loads(grpo_out.read_text(encoding="utf-8"))["dry_run"] is True
+    assert compute_rep4([1, 2, 3, 4, 1, 2, 3, 4]) > 0.0
+    assert compute_think_leak("让我想想") == 1.0
+    assert compute_think_leak("好的，已记下。") == 0.0

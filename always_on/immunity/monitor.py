@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass
 from enum import IntEnum
+from typing import Sequence
 
 
 class ImmunityLevel(IntEnum):
@@ -43,6 +44,24 @@ _THINK_LEAK_PHRASES: tuple[str, ...] = (
     "我在想",
     "先想想",
 )
+
+
+def compute_rep4(token_ids: Sequence[int]) -> float:
+    """Compute fraction of repeated 4-grams in `token_ids` (§8.1)."""
+    n = len(token_ids)
+    if n < 4:
+        return 0.0
+    total = n - 3
+    grams = [tuple(token_ids[i : i + 4]) for i in range(total)]
+    unique = len(set(grams))
+    return (total - unique) / total
+
+
+def compute_think_leak(text: str) -> float:
+    """Return 1.0 if `text` contains meta-reasoning leak phrases, else 0.0 (§8.1)."""
+    if not text:
+        return 0.0
+    return 1.0 if any(phrase in text for phrase in _THINK_LEAK_PHRASES) else 0.0
 
 
 class ImmunityMonitor:
@@ -136,7 +155,7 @@ class ImmunityMonitor:
         while self._tool_timestamps and (now - self._tool_timestamps[0]) > 60.0:
             self._tool_timestamps.popleft()
 
-        leaked = any(phrase in text for phrase in _THINK_LEAK_PHRASES)
+        leaked = compute_think_leak(text) > 0.0
         self._output_leak_flags.append(leaked)
 
     def observe_surprise(self, z_score: float) -> None:
@@ -170,14 +189,7 @@ class ImmunityMonitor:
         self._consecutive_l3 = 0
 
     def _compute_rep4(self) -> float:
-        toks = list(self._rep_window)
-        n = len(toks)
-        if n < 4:
-            return 0.0
-        total = n - 3
-        grams = [tuple(toks[i : i + 4]) for i in range(total)]
-        unique = len(set(grams))
-        return (total - unique) / total
+        return compute_rep4(list(self._rep_window))
 
     def _compute_novelty(self) -> float:
         if not self._novelty_flags:
