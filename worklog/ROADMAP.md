@@ -43,4 +43,5 @@
 - [x] 时间感因果对齐（`<env>` t/dt/idle）与 `<env>`/`<input>` 严格区分专项语料合成（`datasets/temporal_v2/`，含 System Prompt 语义显式化）+ 云端 T4 增量 LoRA 微调
 - [x] S4 GRPO + S5 RAFT 实模闭环云端实跑（`scripts/cloud_grpo_rollout.py --live-model`，`s4_s5_lora_eval.json` 5/5 `pass_rate = 1.0`）
 - [x] O4 决策点首次实模评估（`o4_gate_eval.json`：`o4_memory_score = 0.625 < 0.85` → `PROCEED_O5_L3`）
-- [ ] 修复 `<think>` 后惯性吐 `<tool>` 沉默问题 + 全量 `mixed_s3_train.jsonl` 本地 4060 / 云端 L4 复训，冲刺 §10.4 上线门禁与 O5 夜间 LoRA 巩固
+- [x] 修复 `</think>` 后惯性吐 `<tool>` 沉默问题（`forced_close=True` + `should_stop_generation` + 对称 GRPO Unlikelihood + `datasets/temporal_v3/`）
+- [ ] 使用 `datasets/temporal_v3/mixed_s3_train.jsonl` 在云端 GPU / 4060 开发机复训，冲刺 §10.4 上线门禁与 O5 夜间 LoRA 巩固

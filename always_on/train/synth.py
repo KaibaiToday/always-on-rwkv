@@ -66,6 +66,21 @@ def validate_trajectory(segments: Sequence[AssembledSegment]) -> list[str]:
     return violations
 
 
+def audit_silent_think_masks(segments: Sequence[AssembledSegment]) -> list[str]:
+    """Verify every silent <think> (not followed by <tool>/<memo>) has forced_close=True."""
+    issues: list[str] = []
+    for idx, seg in enumerate(segments):
+        if seg.kind != SegmentKind.THINK or not seg.loss_mask:
+            continue
+        nxt = segments[idx + 1] if idx + 1 < len(segments) else None
+        if nxt is None or nxt.kind not in (SegmentKind.TOOL, SegmentKind.MEMO):
+            if seg.loss_mask[-1]:
+                issues.append(
+                    f"Silent THINK segment {idx} not followed by TOOL/MEMO has unmasked closing </think>"
+                )
+    return issues
+
+
 def _random_env(rng: random.Random, t_sec: int, tok: int, since_memo: int) -> EnvEvent:
     dt = sample_log_uniform_dt(rng)
     idle = sample_log_uniform_dt(rng)
@@ -112,7 +127,7 @@ def synthesize_trajectory(
         ]
         t_env, u_text, t_reply, tool_text = t1_cases[seed % len(t1_cases)]
         segs.append(assembler.render_env(_random_env(rng, 10 + seed * 7, 0, 0)))
-        segs.append(assembler.render_think_body(t_env, forced_close=False))
+        segs.append(assembler.render_think_body(t_env, forced_close=True))
         segs.append(assembler.render_input(InputEvent(src="user", event_id=1 + seed, pri=0, text=u_text)))
         segs.append(assembler.render_think_body(t_reply, forced_close=False))
         segs.append(assembler.render_tool(tool_text))
@@ -148,12 +163,12 @@ def synthesize_trajectory(
         ]
         u_text, tool_text = t3_cases[seed % len(t3_cases)]
         segs.append(assembler.render_env(_random_env(rng, 120 + seed * 15, 45, 200)))
-        segs.append(assembler.render_think_body("暂时没有新消息，保持沉默，不要打扰用户。", forced_close=False))
+        segs.append(assembler.render_think_body("暂时没有新消息，保持沉默，不要打扰用户。", forced_close=True))
         segs.append(assembler.render_input(InputEvent(src="user", event_id=3 + seed, pri=0, text=u_text)))
         segs.append(assembler.render_think_body("用户发出简短询问，直接简短回答，不要把思考过程说出去。", forced_close=False))
         segs.append(assembler.render_tool(tool_text))
         segs.append(assembler.render_tool_result(ToolResultEvent(status="rejected", event_id=3 + seed, reason="rate_limit")))
-        segs.append(assembler.render_think_body("被限流拒绝了，不要重试刷屏，先等待。", forced_close=False))
+        segs.append(assembler.render_think_body("被限流拒绝了，不要重试刷屏，先等待。", forced_close=True))
 
     elif task_type == "T4":
         t4_cases = [
@@ -169,7 +184,7 @@ def synthesize_trajectory(
         segs.append(assembler.render_think_body("已经思考了超过一万六千 token，先固化当前记忆。", forced_close=False))
         segs.append(assembler.render_memo({"目标": goal_v, "进展": prog_v, "待办": todo_v, "用户": user_v}))
         segs.append(assembler.render_env(EnvEvent(t="09:15:02", dt=2.0, idle=302.0, tok=0, since_memo=0)))
-        segs.append(assembler.render_think_body(f"软重置完成，延续“{goal_v}”的目标，不重复开场白。", forced_close=False))
+        segs.append(assembler.render_think_body(f"软重置完成，延续“{goal_v}”的目标，不重复开场白。", forced_close=True))
 
     elif task_type == "T5":
         # 1/3 hit, 1/3 miss, 1/3 noise distractor

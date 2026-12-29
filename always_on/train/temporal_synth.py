@@ -119,7 +119,7 @@ def temporal_spec_to_segments(
         dt1 = round(rng.uniform(15.0, 60.0), 1)
         idle1 = round(dt1 + rng.uniform(60.0, 300.0), 1)
         segs.append(assembler.render_env(_maybe_drop_env(rng, t=t_before, dt=dt1, idle=idle1, tok=24, since_memo=24)))
-        segs.append(assembler.render_think_body(before_t, forced_close=False))
+        segs.append(assembler.render_think_body(before_t, forced_close=True))
 
         dt2 = round(rng.uniform(20.0, 60.0), 1)
         idle2 = round(idle1 + dt2 + rng.uniform(60.0, 300.0), 1)
@@ -148,7 +148,7 @@ def temporal_spec_to_segments(
         idle2 = round(idle1 + dt2, 1)
 
         segs.append(assembler.render_env(_maybe_drop_env(rng, t=_hms(base_sec), dt=dt1, idle=idle1, tok=18, since_memo=18)))
-        segs.append(assembler.render_think_body(e_t1, forced_close=False))
+        segs.append(assembler.render_think_body(e_t1, forced_close=True))
         segs.append(
             assembler.render_env(
                 _maybe_drop_env(
@@ -163,7 +163,7 @@ def temporal_spec_to_segments(
                 )
             )
         )
-        segs.append(assembler.render_think_body(e_t2, forced_close=False))
+        segs.append(assembler.render_think_body(e_t2, forced_close=True))
         segs.append(assembler.render_input(InputEvent(src="user", event_id=1, pri=0, text=u1)))
         segs.append(assembler.render_think_body(r_t, forced_close=False))
         segs.append(assembler.render_tool(r_out))
@@ -174,7 +174,7 @@ def temporal_spec_to_segments(
                 _maybe_drop_env(rng, t=_hms(base_sec + int(max(2, dt2 + dt3))), dt=dt3, idle=dt3, tok=22, since_memo=75)
             )
         )
-        segs.append(assembler.render_think_body(post_t, forced_close=False))
+        segs.append(assembler.render_think_body(post_t, forced_close=True))
 
     elif category == "no_recall_honesty":
         u1 = _strip_forbidden_tags(str(spec.get("user_text") or ""))

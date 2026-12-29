@@ -1,0 +1,9 @@
+{
+  "source_v2_count": 288,
+  "added_no_recall_honesty": 18,
+  "added_env_input_boundary": 18,
+  "total_samples": 324,
+  "total_tokens": 211060,
+  "active_loss_tokens": 107347,
+  "silent_think_mask_leaks": 0
+}

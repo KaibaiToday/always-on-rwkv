@@ -267,3 +267,25 @@ class StreamParser:
     def take_memo(self) -> str | None:
         """Pop and return the oldest completed <memo> body, or None."""
         return self._completed_memos.popleft() if self._completed_memos else None
+
+
+def should_stop_generation(decoded_text: str, *, post_think_grace_chars: int = 10) -> tuple[bool, str]:
+    """Unified stop boundary for turn-level eval and GRPO rollout generation.
+
+    Stops cleanly on </tool>, </memo>, or when the model closes </think> and
+    continues with non-atomic output (or exceeds grace chars) instead of opening <tool>/<memo>.
+    """
+    if TAG_TOOL_CLOSE in decoded_text:
+        return True, "tool_closed"
+    if TAG_MEMO_CLOSE in decoded_text:
+        return True, "memo_closed"
+    if TAG_THINK_CLOSE in decoded_text:
+        after = decoded_text.split(TAG_THINK_CLOSE, 1)[1]
+        if TAG_TOOL_OPEN in after or TAG_MEMO_OPEN in after:
+            return False, "in_atomic"
+        stripped = after.lstrip()
+        if stripped and not (TAG_TOOL_OPEN.startswith(stripped) or TAG_MEMO_OPEN.startswith(stripped)):
+            return True, "silent_after_think"
+        if len(after) >= post_think_grace_chars:
+            return True, "silent_after_think"
+    return False, "continue"

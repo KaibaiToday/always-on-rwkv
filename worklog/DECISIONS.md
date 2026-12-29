@@ -55,3 +55,13 @@
   * **增量 LoRA SFT + S4 GRPO / S5 RAFT**：在 `temporal_only.jsonl`（72 条，18 packed seqs）从 `magpie_s3_polish/adapter_final` 热启训练 `72` 步（`mean_loss = 2.030956`），随后跑 2 轮实模 GRPO+RAFT（`mean_reward = 1.75`, `raft_accepted = 2/4`, `raft_mean_reward = 3.0`）。
   * **终态评测**：5 项 `eval_lora_inference` 套件（`s4_s5_lora_eval.json`）**`pass_rate = 1.0`**、`tool_emit_rate = 1.0`、`forbidden_hit_count = 0`；`o4_gate_eval.json` 中 **`o4_memory_score` 由 `0.25` 升至 `0.625`**（`oneshot = 0.75`, `correction = 0.50`，仍 `< 0.85`，O4 结论 `PROCEED_O5_L3`），且 24h 加速耐力 **`rep4` 由 `0.3509` 降至 `0.1228`**（`novelty = 0.8772`, `no_deadloop = true`）。
 * **关键发现（沉默破防问题）**：`o4_gate_eval.json` 中 `silence_correct_rate` 从 `0.75` 降至 `0.0`——模型在 `<think>` 内已正确判断“无需提醒/非用户发言”，但因 `eval_s0_and_o4.py` 仅以 `</tool>` 截断且 SFT/RAFT 强化了 `</think><tool>` 连写习惯，导致模型在 `</think>` 后仍惯性吐出 `<tool>无需提醒...</tool>`。后续需：1) 在推理与训练解码边界将“`<think>...</think>` 后直接接 `<env>`/结束”设为合法沉默终止；2) 在本地 RTX 4060（`bf16`）或云端 L4/A100 上用 `mixed_s3_train.jsonl` + 沉默负样本惩罚重训并复测 §10.4 门禁。
+
+## D010 · 修复静默 `</think>` 掩码、统一停止边界与对称 GRPO 负样本惩罚（2026-12-29）
+* **根因梳理**：
+  1. `synth.py` / `llm_synth.py` / `temporal_synth.py` 对无需回复的静默 `<think>` 误传 `forced_close=False`，导致模型在 `temporal_only.jsonl`（72/72 条，108 处）与 `mixed_s3_train.jsonl`（208/288 条，284 处）上学习主动闭合 `</think>` 并继而惯性接 `<tool>`。
+  2. `eval_s0_and_o4.py` 仅在 `</tool>` 停止，未对沉默路径设置合法停止边界；`HFModelGRPORaftBackend` 仅对 `adv > 0` 更新且 rollout 偏向发言样本，未对误开口的 `<tool>` 施加负样本抑制。
+* **修复措施**：
+  1. 所有静默 `<think>` 段统一改为 `forced_close=True`，并在 `synth.py` 新增 `audit_silent_think_masks` 审计函数。
+  2. 在 `always_on/runtime/parser.py` 新增 `should_stop_generation`，同时接入 `eval_s0_and_o4.py` 与 `HFModelGRPORaftBackend.sample_rollouts`。
+  3. `HFModelGRPORaftBackend` 改为 50/50 静默/发言均衡模板（`build_live_rollout_specs`）、RAFT 静默候选强制 `forced_close=True`，并在 `apply_grpo_step` 对 `adv < 0`（误开口时仅掩码 `<tool>`）施加有界 Unlikelihood 惩罚（`compute_unlikelihood_loss_torch`）+ 梯度裁剪。
+  4. 新增 `scripts/repair_silence_masks.py`，原位修复 `datasets/temporal_v2/` 并将全量零泄漏 `datasets/temporal_v3/mixed_s3_train.jsonl`（324 条，211,060 tokens，0 处静默 `</think>` 泄漏）导出就绪。

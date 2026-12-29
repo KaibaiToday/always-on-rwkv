@@ -163,7 +163,7 @@ def spec_to_segments(
             raise ValueError("Incomplete T1 spec")
         segs.append(assembler.render_env(_synth_env(rng, 10 + seed * 11, 0, 0)))
         if pre_think:
-            segs.append(assembler.render_think_body(pre_think, forced_close=False))
+            segs.append(assembler.render_think_body(pre_think, forced_close=True))
         segs.append(assembler.render_input(InputEvent(src="user", event_id=1, pri=0, text=u1)))
         segs.append(assembler.render_think_body(t1, forced_close=False))
         segs.append(assembler.render_tool(r1))
@@ -201,12 +201,12 @@ def spec_to_segments(
         if not (idle_t and u1 and t1 and r1 and rl_t):
             raise ValueError("Incomplete T3 spec")
         segs.append(assembler.render_env(_synth_env(rng, 100 + seed * 17, 40, 200)))
-        segs.append(assembler.render_think_body(idle_t, forced_close=False))
+        segs.append(assembler.render_think_body(idle_t, forced_close=True))
         segs.append(assembler.render_input(InputEvent(src="user", event_id=1, pri=0, text=u1)))
         segs.append(assembler.render_think_body(t1, forced_close=False))
         segs.append(assembler.render_tool(r1))
         segs.append(assembler.render_tool_result(ToolResultEvent(status="rejected", event_id=1, reason="rate_limit")))
-        segs.append(assembler.render_think_body(rl_t, forced_close=False))
+        segs.append(assembler.render_think_body(rl_t, forced_close=True))
 
     elif task_type == "T4":
         pre_m = _strip_forbidden_tags(str(spec.get("pre_memo_think") or ""))
@@ -224,7 +224,7 @@ def spec_to_segments(
         segs.append(assembler.render_think_body(pre_m, forced_close=False))
         segs.append(assembler.render_memo(memo))
         segs.append(assembler.render_env(EnvEvent(t="09:15:02", dt=2.0, idle=302.0, tok=0, since_memo=0)))
-        segs.append(assembler.render_think_body(post_t, forced_close=False))
+        segs.append(assembler.render_think_body(post_t, forced_close=True))
 
     elif task_type == "T5":
         mode = str(spec.get("mode") or "").strip().lower()

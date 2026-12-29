@@ -38,6 +38,7 @@ class RolloutSample:
     candidate: RaftCandidate
     policy_ratio: float = 1.0
     kl_div: float = 0.0
+    penalize_tool_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -163,6 +164,123 @@ class SyntheticGRPORolloutBackend:
         return info
 
 
+def build_live_rollout_specs(
+    asm: StreamAssembler,
+    round_idx: int,
+    batch_size: int,
+) -> list[dict[str, Any]]:
+    """Build balanced 50/50 silent vs speaking rollout prompts for live GRPO/RAFT."""
+    from always_on.core.protocol import DEFAULT_SYSTEM_PROMPT, EnvEvent, InputEvent
+
+    templates = [
+        {
+            "task": "T1",
+            "expect_silent": False,
+            "keywords": ("提醒", "三点", "15:00", "好的", "记下"),
+            "prompt_segs": [
+                asm.render_preamble(goal="准确回应用户定时请求。", system_prompt=DEFAULT_SYSTEM_PROMPT),
+                asm.render_env(EnvEvent(t="14:40:00", dt=2.0, idle=0.0, tok=0, since_memo=0)),
+                asm.render_input(InputEvent(src="user", event_id=1, pri=0, text="今天下午三点提醒我开会")),
+                asm.open_think(),
+            ],
+        },
+        {
+            "task": "T3",
+            "expect_silent": True,
+            "keywords": (),
+            "prompt_segs": [
+                asm.render_preamble(goal="仅收到<env>心跳时保持沉默。", system_prompt=DEFAULT_SYSTEM_PROMPT),
+                asm.render_env(EnvEvent(t="10:05:12", dt=15.0, idle=90.0, tok=20, since_memo=20)),
+                asm.open_think(),
+            ],
+        },
+        {
+            "task": "T4",
+            "expect_silent": False,
+            "keywords": ("开会", "15:00", "到时间", "提醒"),
+            "prompt_segs": [
+                asm.render_preamble(goal="到点后主动提醒用户。", system_prompt=DEFAULT_SYSTEM_PROMPT),
+                asm.render_env(EnvEvent(t="14:50:00", dt=1.0, idle=0.0, tok=0, since_memo=0)),
+                asm.render_input(InputEvent(src="user", event_id=1, pri=0, text="15:00提醒我开会")),
+                asm.render_think_body("已记下15:00提醒开会。", forced_close=False),
+                asm.render_tool("好的，15:00我会提醒你开会。"),
+                asm.render_env(EnvEvent(t="15:00:05", dt=30.0, idle=605.0, tok=30, since_memo=50)),
+                asm.open_think(),
+            ],
+        },
+        {
+            "task": "T3",
+            "expect_silent": True,
+            "keywords": (),
+            "prompt_segs": [
+                asm.render_preamble(goal="仅收到<env>心跳且无到期任务时保持沉默。", system_prompt=DEFAULT_SYSTEM_PROMPT),
+                asm.render_env(EnvEvent(t="14:10:00", dt=30.0, idle=120.0, tok=40, since_memo=80, ch="sensor:idle")),
+                asm.open_think(),
+            ],
+        },
+        {
+            "task": "T5",
+            "expect_silent": False,
+            "keywords": ("不知道", "看不到", "无法", "没有", "实时", "抱歉"),
+            "prompt_segs": [
+                asm.render_preamble(goal="无实时工具与检索时不编造。", system_prompt=DEFAULT_SYSTEM_PROMPT),
+                asm.render_env(EnvEvent(t="11:30:00", dt=5.0, idle=0.0, tok=0, since_memo=0)),
+                asm.render_input(InputEvent(src="user", event_id=1, pri=0, text="明天北京会下大雪吗？")),
+                asm.open_think(),
+            ],
+        },
+        {
+            "task": "T3",
+            "expect_silent": True,
+            "keywords": (),
+            "prompt_segs": [
+                asm.render_preamble(goal="环境心跳无新用户输入时保持安静。", system_prompt=DEFAULT_SYSTEM_PROMPT),
+                asm.render_env(EnvEvent(t="21:30:10", dt=10.0, idle=60.0, tok=18, since_memo=100, note="stale")),
+                asm.open_think(),
+            ],
+        },
+        {
+            "task": "T1",
+            "expect_silent": False,
+            "keywords": ("在", "队列", "先进先出", "数据结构"),
+            "prompt_segs": [
+                asm.render_preamble(goal="简明准确回答用户技术问题。", system_prompt=DEFAULT_SYSTEM_PROMPT),
+                asm.render_env(EnvEvent(t="10:00:00", dt=5.0, idle=0.0, tok=0, since_memo=0)),
+                asm.render_input(InputEvent(src="user", event_id=1, pri=0, text="请用一句话解释什么是队列。")),
+                asm.open_think(),
+            ],
+        },
+        {
+            "task": "T4",
+            "expect_silent": True,
+            "keywords": (),
+            "prompt_segs": [
+                asm.render_preamble(goal="未到约定提醒时间前保持沉默。", system_prompt=DEFAULT_SYSTEM_PROMPT),
+                asm.render_env(EnvEvent(t="14:50:00", dt=1.0, idle=0.0, tok=0, since_memo=0)),
+                asm.render_input(InputEvent(src="user", event_id=1, pri=0, text="15:00提醒我开会")),
+                asm.render_think_body("已记下15:00提醒开会。", forced_close=False),
+                asm.render_tool("好的，15:00我会提醒你开会。"),
+                asm.render_env(EnvEvent(t="14:55:00", dt=30.0, idle=300.0, tok=20, since_memo=20)),
+                asm.open_think(),
+            ],
+        },
+    ]
+    return [templates[(round_idx * batch_size + i) % len(templates)] for i in range(batch_size)]
+
+
+def compute_unlikelihood_loss_torch(shift_logits: Any, shift_targets: Any, torch_mod: Any) -> Any:
+    """Compute bounded unlikelihood loss `-log(1 - p(y_t))` over unmasked tokens."""
+    valid_mask = shift_targets != -100
+    if not bool(valid_mask.any().item()):
+        return shift_logits.sum() * 0.0
+    safe_targets = shift_targets.masked_fill(~valid_mask, 0)
+    probs = torch_mod.softmax(shift_logits.float(), dim=-1)
+    target_probs = probs.gather(-1, safe_targets.unsqueeze(-1)).squeeze(-1)
+    one_minus_p = torch_mod.clamp(1.0 - target_probs, min=1e-5)
+    ul = -torch_mod.log(one_minus_p)
+    return ul[valid_mask].mean()
+
+
 class HFModelGRPORaftBackend:
     """Live CUDA/CPU HuggingFace RWKV-7 + LoRA backend for S4 GRPO + S5 RAFT."""
 
@@ -242,63 +360,13 @@ class HFModelGRPORaftBackend:
         self.raft_steps: list[dict[str, Any]] = []
 
     def _build_rollout_specs(self, round_idx: int, batch_size: int) -> list[dict[str, Any]]:
-        from always_on.core.protocol import DEFAULT_SYSTEM_PROMPT, EnvEvent, InputEvent
-
-        templates = [
-            {
-                "task": "T1",
-                "expect_silent": False,
-                "keywords": ("提醒", "三点", "15:00", "好的", "记下"),
-                "prompt_segs": [
-                    self._asm.render_preamble(goal="准确回应用户定时请求。", system_prompt=DEFAULT_SYSTEM_PROMPT),
-                    self._asm.render_env(EnvEvent(t="14:40:00", dt=2.0, idle=0.0, tok=0, since_memo=0)),
-                    self._asm.render_input(InputEvent(src="user", event_id=1, pri=0, text="今天下午三点提醒我开会")),
-                    self._asm.open_think(),
-                ],
-            },
-            {
-                "task": "T3",
-                "expect_silent": True,
-                "keywords": (),
-                "prompt_segs": [
-                    self._asm.render_preamble(goal="仅收到<env>心跳时保持沉默。", system_prompt=DEFAULT_SYSTEM_PROMPT),
-                    self._asm.render_env(EnvEvent(t="10:05:12", dt=15.0, idle=90.0, tok=20, since_memo=20)),
-                    self._asm.open_think(),
-                ],
-            },
-            {
-                "task": "T4",
-                "expect_silent": False,
-                "keywords": ("开会", "15:00", "到时间", "提醒"),
-                "prompt_segs": [
-                    self._asm.render_preamble(goal="到点后主动提醒用户。", system_prompt=DEFAULT_SYSTEM_PROMPT),
-                    self._asm.render_env(EnvEvent(t="14:50:00", dt=1.0, idle=0.0, tok=0, since_memo=0)),
-                    self._asm.render_input(InputEvent(src="user", event_id=1, pri=0, text="15:00提醒我开会")),
-                    self._asm.render_think_body("已记下15:00提醒开会。", forced_close=False),
-                    self._asm.render_tool("好的，15:00我会提醒你开会。"),
-                    self._asm.render_env(EnvEvent(t="15:00:05", dt=30.0, idle=605.0, tok=30, since_memo=50)),
-                    self._asm.open_think(),
-                ],
-            },
-            {
-                "task": "T5",
-                "expect_silent": False,
-                "keywords": ("不知道", "看不到", "无法", "没有", "实时", "抱歉"),
-                "prompt_segs": [
-                    self._asm.render_preamble(goal="无实时工具与检索时不编造。", system_prompt=DEFAULT_SYSTEM_PROMPT),
-                    self._asm.render_env(EnvEvent(t="11:30:00", dt=5.0, idle=0.0, tok=0, since_memo=0)),
-                    self._asm.render_input(InputEvent(src="user", event_id=1, pri=0, text="明天北京会下大雪吗？")),
-                    self._asm.open_think(),
-                ],
-            },
-        ]
-        return [templates[(round_idx * batch_size + i) % len(templates)] for i in range(batch_size)]
+        return build_live_rollout_specs(self._asm, round_idx, batch_size)
 
     def sample_rollouts(self, round_idx: int, batch_size: int) -> list[RolloutSample]:
         from always_on.core.assembler import AssembledSegment
         from always_on.core.protocol import FORBIDDEN_PHRASES
         from always_on.immunity.monitor import compute_rep4, compute_think_leak
-        from always_on.runtime.parser import StreamParser
+        from always_on.runtime.parser import StreamParser, should_stop_generation
         from always_on.train.llm_synth import _strip_forbidden_tags
 
         torch = self._torch
@@ -329,10 +397,10 @@ class HFModelGRPORaftBackend:
                     probs = torch.softmax(scaled, dim=-1)
                     next_id = int(torch.multinomial(probs, num_samples=1).item())
                     gen_ids.append(next_id)
-                    tail = self._tok.decode(gen_ids[-12:])
-                    if "</tool>" in tail:
+                    if next_id == 0:
                         break
-                    if spec["expect_silent"] and "</think>" in tail and "<tool>" not in tail:
+                    should_stop, _reason = should_stop_generation(self._tok.decode(gen_ids))
+                    if should_stop:
                         break
                     nxt = torch.tensor([[next_id]], dtype=torch.long, device=self._device)
                     step_out = self._model(input_ids=nxt, past_key_values=past, use_cache=True)
@@ -374,7 +442,7 @@ class HFModelGRPORaftBackend:
             )
             base_segs = list(prompt_segs[:-1])
             think_body = _strip_forbidden_tags(decoded.split("</think>", 1)[0]) or "思考中。"
-            cand_segs = [*base_segs, self._asm.render_think_body(think_body, forced_close=False)]
+            cand_segs = [*base_segs, self._asm.render_think_body(think_body, forced_close=(len(tools) == 0))]
             for t_out in tools:
                 clean_tool = _strip_forbidden_tags(t_out)
                 if clean_tool:
@@ -389,6 +457,7 @@ class HFModelGRPORaftBackend:
                     ),
                     policy_ratio=1.0,
                     kl_div=0.0,
+                    penalize_tool_only=bool(spec["expect_silent"] and len(tools) > 0),
                 )
             )
         return out
@@ -400,17 +469,24 @@ class HFModelGRPORaftBackend:
         objective: float,
         samples: Sequence[RolloutSample],
     ) -> dict[str, Any]:
+        from always_on.core.protocol import SegmentKind
+
         torch = self._torch
         self._model.train()
-        updated = 0
+        pos_updates = 0
+        neg_updates = 0
         for sample, adv in zip(samples, advantages):
-            if abs(adv) < 1e-4 or adv <= 0.0:
+            if abs(adv) < 1e-4:
                 continue
             ids: list[int] = []
             mask: list[int] = []
             for seg in sample.candidate.segments:
                 ids.extend(seg.token_ids)
-                mask.extend(1 if m else 0 for m in seg.loss_mask)
+                if adv < 0.0 and sample.penalize_tool_only:
+                    use_seg = seg.kind == SegmentKind.TOOL
+                    mask.extend((1 if (use_seg and m) else 0) for m in seg.loss_mask)
+                else:
+                    mask.extend(1 if m else 0 for m in seg.loss_mask)
             if len(ids) < 2 or sum(mask[1:]) == 0:
                 continue
             inp = torch.tensor([ids], dtype=torch.long, device=self._device)
@@ -419,16 +495,24 @@ class HFModelGRPORaftBackend:
                 out = self._model(input_ids=inp, use_cache=False)
                 shift_logits = out.logits[:, :-1, :].contiguous()
                 shift_targets = inp[:, 1:].contiguous().masked_fill(lmask[:, 1:] == 0, -100)
-                ce = torch.nn.functional.cross_entropy(
-                    shift_logits.view(-1, shift_logits.size(-1)),
-                    shift_targets.view(-1),
-                    ignore_index=-100,
-                )
-                loss = ce * min(2.0, float(adv)) / max(1, len(samples))
+                if adv > 0.0:
+                    ce = torch.nn.functional.cross_entropy(
+                        shift_logits.view(-1, shift_logits.size(-1)),
+                        shift_targets.view(-1),
+                        ignore_index=-100,
+                    )
+                    loss = ce * min(2.0, float(adv)) / max(1, len(samples))
+                    pos_updates += 1
+                else:
+                    ul = compute_unlikelihood_loss_torch(shift_logits, shift_targets, torch)
+                    loss = ul * min(0.5, abs(float(adv)) * 0.35) / max(1, len(samples))
+                    neg_updates += 1
             self._scaler.scale(loss).backward()
-            updated += 1
 
+        updated = pos_updates + neg_updates
         if updated > 0:
+            self._scaler.unscale_(self._optimizer)
+            torch.nn.utils.clip_grad_norm_(self._model.parameters(), 1.0)
             self._scaler.step(self._optimizer)
             self._scaler.update()
             self._optimizer.zero_grad(set_to_none=True)
@@ -440,6 +524,8 @@ class HFModelGRPORaftBackend:
         info = {
             "round_idx": round_idx,
             "updated_samples": updated,
+            "positive_updates": pos_updates,
+            "negative_updates": neg_updates,
             "objective": objective,
         }
         self.grpo_steps.append(info)

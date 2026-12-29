@@ -30,7 +30,7 @@ from always_on.runtime.bus import InputBus
 from always_on.runtime.cuda_env import prepare_fla_rwkv7_for_device
 from always_on.runtime.executive import Executive
 from always_on.runtime.hf_worker import HFRwkv7Worker
-from always_on.runtime.parser import StreamParser
+from always_on.runtime.parser import StreamParser, should_stop_generation
 from always_on.runtime.surprise import SurpriseGate
 from always_on.runtime.worker import MockWorker, ModelWorker, SamplingConfig
 from always_on.train.cloud_runner import load_train_config
@@ -61,8 +61,10 @@ def _run_prompt_with_worker(
         state = step_res.state
         gen_ids.append(step_res.token_id)
         parser.push(step_res.token_id)
-        decoded_tail = tok.decode(gen_ids[-12:])
-        if "</tool>" in decoded_tail:
+        if step_res.token_id == 0:
+            break
+        should_stop, _reason = should_stop_generation(tok.decode(gen_ids))
+        if should_stop:
             break
     latency_s = time.perf_counter() - t0
     decoded = tok.decode(gen_ids)
