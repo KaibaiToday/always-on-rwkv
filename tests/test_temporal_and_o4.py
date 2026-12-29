@@ -87,3 +87,13 @@ def test_eval_s0_and_o4_dry_run_and_grpo_dry_run(tmp_path: Path) -> None:
     assert compute_rep4([1, 2, 3, 4, 1, 2, 3, 4]) > 0.0
     assert compute_think_leak("让我想想") == 1.0
     assert compute_think_leak("好的，已记下。") == 0.0
+
+    # Canonical rollout segment reconstruction must satisfy I1-I8
+    tok = RwkvWorldTokenizer(VOCAB)
+    asm = StreamAssembler(tok)
+    segs = [
+        asm.render_preamble(goal="测试"),
+        asm.render_think_body("思考中。", forced_close=False),
+        asm.render_tool("好的。"),
+    ]
+    assert validate_trajectory(segs) == []

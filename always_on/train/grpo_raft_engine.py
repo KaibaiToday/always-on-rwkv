@@ -172,6 +172,7 @@ class HFModelGRPORaftBackend:
         train_config_path: str | Path,
         vocab_path: str | Path = "assets/tokenizer/rwkv_vocab_v20230424.json",
         init_adapter_dir: str | Path | None = None,
+        output_dir: str | Path | None = None,
         lr: float = 5e-5,
         max_new_tokens: int = 128,
     ) -> None:
@@ -227,6 +228,9 @@ class HFModelGRPORaftBackend:
             self._model = get_peft_model(base_model, lcfg)
 
         self._model.to(self._device)
+        self._output_dir = Path(output_dir) if output_dir is not None else None
+        self._use_fp16_scaler = self._device == "cuda" and self._dtype == torch.float16
+        self._scaler = torch.amp.GradScaler("cuda", enabled=self._use_fp16_scaler)
         self._optimizer = torch.optim.AdamW(self._model.parameters(), lr=lr)
         model_vocab = int(getattr(getattr(self._model, "config", None), "vocab_size", self._tok.vocab_size))
         max_vocab = min(model_vocab, self._tok.vocab_size)
@@ -291,10 +295,11 @@ class HFModelGRPORaftBackend:
         return [templates[(round_idx * batch_size + i) % len(templates)] for i in range(batch_size)]
 
     def sample_rollouts(self, round_idx: int, batch_size: int) -> list[RolloutSample]:
-        from always_on.core.protocol import FORBIDDEN_PHRASES, SegmentKind
+        from always_on.core.assembler import AssembledSegment
+        from always_on.core.protocol import FORBIDDEN_PHRASES
         from always_on.immunity.monitor import compute_rep4, compute_think_leak
         from always_on.runtime.parser import StreamParser
-        from always_on.train.dataset import AssembledSegment
+        from always_on.train.llm_synth import _strip_forbidden_tags
 
         torch = self._torch
         self._model.eval()
@@ -367,18 +372,19 @@ class HFModelGRPORaftBackend:
                 think_leak_rate=leak,
                 rep4=rep4,
             )
-            gen_seg = AssembledSegment(
-                kind=SegmentKind.THINK,
-                text=decoded,
-                token_ids=tuple(gen_ids),
-                loss_mask=(True,) * len(gen_ids),
-            )
+            base_segs = list(prompt_segs[:-1])
+            think_body = _strip_forbidden_tags(decoded.split("</think>", 1)[0]) or "思考中。"
+            cand_segs = [*base_segs, self._asm.render_think_body(think_body, forced_close=False)]
+            for t_out in tools:
+                clean_tool = _strip_forbidden_tags(t_out)
+                if clean_tool:
+                    cand_segs.append(self._asm.render_tool(clean_tool))
             out.append(
                 RolloutSample(
                     candidate=RaftCandidate(
                         sample_id=f"live_r{round_idx}_{spec['task']}_{idx}",
                         task_type=spec["task"],
-                        segments=[*prompt_segs, gen_seg],
+                        segments=cand_segs,
                         outcome=outcome,
                     ),
                     policy_ratio=1.0,
@@ -419,12 +425,17 @@ class HFModelGRPORaftBackend:
                     ignore_index=-100,
                 )
                 loss = ce * min(2.0, float(adv)) / max(1, len(samples))
-            loss.backward()
+            self._scaler.scale(loss).backward()
             updated += 1
 
         if updated > 0:
-            self._optimizer.step()
+            self._scaler.step(self._optimizer)
+            self._scaler.update()
             self._optimizer.zero_grad(set_to_none=True)
+            if self._output_dir is not None:
+                final_dir = self._output_dir / "adapter_final"
+                final_dir.mkdir(parents=True, exist_ok=True)
+                self._model.save_pretrained(str(final_dir))
 
         info = {
             "round_idx": round_idx,
@@ -455,8 +466,9 @@ class HFModelGRPORaftBackend:
             with torch.amp.autocast(device_type=self._device, dtype=self._dtype, enabled=self._device == "cuda"):
                 outputs = self._model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False)
                 loss = masked_causal_ce_torch(outputs.logits, input_ids, loss_mask, torch)
-            loss.backward()
-            self._optimizer.step()
+            self._scaler.scale(loss).backward()
+            self._scaler.step(self._optimizer)
+            self._scaler.update()
             self._optimizer.zero_grad(set_to_none=True)
             losses.append(float(loss.detach().cpu().item()))
 

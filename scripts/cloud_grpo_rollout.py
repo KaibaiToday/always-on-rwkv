@@ -57,6 +57,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 train_config_path=args.config,
                 vocab_path=args.vocab_path,
                 init_adapter_dir=args.init_adapter,
+                output_dir=out_dir,
                 lr=args.lr,
             )
         summary["grpo_raft"] = run_grpo_raft_loop(
