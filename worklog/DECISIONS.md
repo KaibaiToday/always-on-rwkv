@@ -65,3 +65,15 @@
   2. 在 `always_on/runtime/parser.py` 新增 `should_stop_generation`，同时接入 `eval_s0_and_o4.py` 与 `HFModelGRPORaftBackend.sample_rollouts`。
   3. `HFModelGRPORaftBackend` 改为 50/50 静默/发言均衡模板（`build_live_rollout_specs`）、RAFT 静默候选强制 `forced_close=True`，并在 `apply_grpo_step` 对 `adv < 0`（误开口时仅掩码 `<tool>`）施加有界 Unlikelihood 惩罚（`compute_unlikelihood_loss_torch`）+ 梯度裁剪。
   4. 新增 `scripts/repair_silence_masks.py`，原位修复 `datasets/temporal_v2/` 并将全量零泄漏 `datasets/temporal_v3/mixed_s3_train.jsonl`（324 条，211,060 tokens，0 处静默 `</think>` 泄漏）导出就绪。
+
+## D011 · 云端 L4 冷启 `temporal_v3` 52 步复训 + 对称 GRPO 实测诊断（2026-12-29）
+* **运行环境**：Colab `NVIDIA L4`（23 GB），`configs/train_lora_l4.yaml`（`bf16`, `r=24`, `max_length=8192`）；因未挂载 Google Drive，从基座 `fla-hub/rwkv7-1.5B-world` **零热启**直接训练。
+* **实测过程与指标**：
+  * **SFT**（`temporal_v3/mixed_s3_train.jsonl`，`batch_size=1, grad_accum=2, epochs=2, lr=8e-5`）：`324` 条 packed 为 `26` 条长序列，仅更新 **`52` 步**（`mean_loss = 2.103965`）。
+  * **对称 GRPO + RAFT**（3 轮，`rollout_batch=8`）：`mean_reward` 为 `-0.1368 → -0.75 → -1.375`，`hard_gated_fraction` 为 `0.625 → 0.75 → 0.875`，`raft_accepted` 为 `2 / 1 / 1`（`raft_mean_reward = 2.98~3.0`）。
+  * **评测结果**：
+    * `eval_lora_inference`（单条推理）：`protocol_valid = true`, `forbidden_hits = []`。
+    * `eval_s0_and_o4`（`v3_eval_s0_o4.json`）：`temporal_boundary_probes pass_rate = 0.25`（`silence_correct_rate = 0.0`），`endurance_24h` `no_deadloop = true`（`rep4 = 0.1667`, `delivered_count = 0`），`o4_memory_score = 0.375`（`oneshot = 0.25, correction = 0.50 → PROCEED_O5_L3`），`release_gates_10_4.passed = false`。
+* **失败根因诊断（对比 D006+D009 的 252 步热启）**：
+  1. **SFT 步数严重不足**：`52` 步冷启远低于收敛所需步数（D006+D009 为 `252` 步），导致 `<input>` 问答甚至未学会在 96 token 内闭合 `</think>`（`input_reply_1/2` 超时），随后对未收敛策略做 3 轮负向 GRPO Unlikelihood 反而放大了退化。
+  2. **沉默控制仍需在训练与解码层双管齐下**：`temporal_before_due_silent` 出现 `"...不到时间我不会说话。</think>\n<tool>..."`——在 `</think>` 后输出 `\n` 绕过了 `should_stop_generation` 的空格前瞻窗口并滑入 `<tool>`；后续需：1) 挂载 Drive 热启或将 `epochs` 提至 `6–8`（或缩短 `pack_max_length=2048` 提高更新步数至 250+）；2) 在 `should_stop_generation` 中将 `</think>\n`（不紧邻 `<tool>`/`<memo>`）直接判为 `silent_after_think` 停止或对 SFT 未收敛前关闭负向 GRPO。
