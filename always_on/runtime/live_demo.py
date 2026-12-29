@@ -79,6 +79,10 @@ class AlwaysOnLiveRuntime:
         top_p: float = 0.8,
         max_tool_tokens: int = 256,
         enable_recall: bool = False,
+        adaptive_cadence: bool = True,
+        think_hz: float = 12.0,
+        think_hz_idle: float = 2.5,
+        idle_threshold_s: float = 10.0,
     ) -> None:
         self.worker = worker
         self.tokenizer = tokenizer
@@ -90,9 +94,14 @@ class AlwaysOnLiveRuntime:
         self.snapshot_period_s = float(snapshot_period_s)
         self.step_sleep_s = float(step_sleep_s)
         self.enable_recall = bool(enable_recall)
+        self.adaptive_cadence = bool(adaptive_cadence)
+        self.think_hz = float(think_hz)
+        self.think_hz_idle = float(think_hz_idle)
+        self.idle_threshold_s = float(idle_threshold_s)
 
         self._lock = threading.RLock()
         self._stop_event = threading.Event()
+        self._wake_event = threading.Event()
         self._thread: threading.Thread | None = None
         self.running = False
 
@@ -155,6 +164,9 @@ class AlwaysOnLiveRuntime:
             env_period_s=self.env_period_s,
             snapshot_period_s=self.snapshot_period_s,
             max_tool_tokens=max_tool_tokens,
+            think_hz=self.think_hz,
+            think_hz_idle=self.think_hz_idle,
+            idle_threshold_s=self.idle_threshold_s,
             surprise_gate=self.surprise_gate,
             memory_log=self.episodic_log,
             recall_engine=self.recall_engine if self.enable_recall else None,
@@ -230,6 +242,7 @@ class AlwaysOnLiveRuntime:
         """Stop background thread cleanly."""
         self.running = False
         self._stop_event.set()
+        self._wake_event.set()
         if self._thread is not None and self._thread.is_alive():
             self._thread.join(timeout=timeout_s)
 
@@ -264,15 +277,27 @@ class AlwaysOnLiveRuntime:
     def _run_loop(self) -> None:
         while not self._stop_event.is_set():
             did_step = False
+            target_hz = self.think_hz
+            t_start = time.perf_counter()
             with self._lock:
                 if self.running and self.executive.booted:
                     try:
-                        self._step_locked(time.time())
+                        info = self._step_locked(time.time())
+                        target_hz = float(info.get("think_hz", self.think_hz))
                         did_step = True
                     except Exception as exc:  # pragma: no cover - defensive runtime guard
                         self.running = False
                         self._log("ERROR", f"常驻循环异常已暂停: {exc!r}")
-            time.sleep(self.step_sleep_s if did_step else 0.05)
+            step_elapsed = time.perf_counter() - t_start
+            if did_step and self.adaptive_cadence:
+                cadence_sleep = max(self.step_sleep_s, (1.0 / max(0.5, target_hz)) - step_elapsed)
+                if self.env_period_s < 1.0:
+                    cadence_sleep = min(cadence_sleep, max(self.step_sleep_s, self.env_period_s / 5.0))
+                sleep_s = cadence_sleep
+            else:
+                sleep_s = self.step_sleep_s if did_step else 0.05
+            self._wake_event.wait(timeout=sleep_s)
+            self._wake_event.clear()
 
     def submit_user_message(self, text: str) -> None:
         """Enqueue a user `<input>` event to preempt the running stream at the next token boundary."""
@@ -284,6 +309,7 @@ class AlwaysOnLiveRuntime:
             self.text_adapter.push_text(clean, now, final=True, needs_recall=self.enable_recall)
             self.chat_history.append({"role": "user", "content": clean})
             self._log("INPUT", f"入队 <input> 等待抢占 | text={clean[:40]!r}")
+            self._wake_event.set()
 
     def inject_env_now(self) -> None:
         """Force an immediate `<env>` heartbeat on the next/current step."""
@@ -294,6 +320,7 @@ class AlwaysOnLiveRuntime:
             self.env_ticks += 1
             self._sync_decoded_stream()
             self._log("ENV", f"手动注入 <env> 心跳 #{self.env_ticks}")
+            self._wake_event.set()
 
     def update_sampling(self, temperature: float, top_p: float = 0.8) -> None:
         """Update sampling hyperparameters live."""
@@ -350,11 +377,14 @@ class AlwaysOnLiveRuntime:
 
             avg_dt = (sum(self._step_dts) / len(self._step_dts)) if self._step_dts else 0.0
             tok_s = round(1.0 / avg_dt, 1) if avg_dt > 0 else 0.0
-            lvl = self.monitor.level(time.time()).name
+            now_ts = time.time()
+            lvl = self.monitor.level(now_ts).name
+            cur_hz = self.executive.current_think_hz(now_ts)
+            cadence_tag = "低功耗独白" if cur_hz <= (self.think_hz_idle + 0.5) else "活跃"
             state_label = "运行中 (Always-On)" if self.running else "已暂停"
             status_str = (
                 f"{state_label} | step={getattr(self.executive.state, 'step', 0)} | "
-                f"speed={tok_s} tok/s | <env>={self.env_ticks} | "
+                f"节律={cur_hz:.1f}Hz({cadence_tag}) | speed={tok_s} tok/s | <env>={self.env_ticks} | "
                 f"抢占={self.preempt_count} | <tool>={self.tool_delivered_count} | "
                 f"免疫={lvl} | 记忆={len(self.episodic_log.all_entries())}"
             )

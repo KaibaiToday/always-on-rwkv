@@ -39,6 +39,8 @@ class RolloutSample:
     policy_ratio: float = 1.0
     kl_div: float = 0.0
     penalize_tool_only: bool = False
+    group_id: int = 0
+    old_logprobs: tuple[float, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -268,6 +270,245 @@ def build_live_rollout_specs(
     return [templates[(round_idx * batch_size + i) % len(templates)] for i in range(batch_size)]
 
 
+_SCHEDULE_HALLUCINATION_TERMS: tuple[str, ...] = (
+    "日程",
+    "开会",
+    "下一次提醒",
+    "提醒任务",
+    "闹钟",
+)
+
+
+def build_rl_memory_curriculum_specs(
+    asm: StreamAssembler,
+    round_idx: int,
+    batch_size: int,
+) -> list[dict[str, Any]]:
+    """Build 12 diverse, non-schedule-biased RL prompts for multi-turn state memory & silence."""
+    from always_on.core.protocol import DEFAULT_SYSTEM_PROMPT, EnvEvent, InputEvent
+
+    def _mem_prompt(goal: str, fact_in: str, fact_th: str, fact_out: str, q_in: str) -> list[Any]:
+        return [
+            asm.render_preamble(goal=goal, system_prompt=DEFAULT_SYSTEM_PROMPT),
+            asm.render_env(EnvEvent(t="10:00:00", dt=1.0, idle=0.0, tok=0, since_memo=0)),
+            asm.render_input(InputEvent(src="user", event_id=1, pri=0, text=fact_in)),
+            asm.render_think_body(fact_th, forced_close=False),
+            asm.render_tool(fact_out),
+            asm.render_env(EnvEvent(t="10:02:15", dt=135.0, idle=135.0, tok=18, since_memo=18)),
+            asm.render_think_body("用户暂时没有继续说话，保持低功耗观察，记住刚才的信息。", forced_close=True),
+            asm.render_env(EnvEvent(t="10:05:30", dt=195.0, idle=330.0, tok=24, since_memo=42)),
+            asm.render_think_body("只是时钟心跳更新，继续安静等待。", forced_close=True),
+            asm.render_env(EnvEvent(t="10:08:45", dt=195.0, idle=525.0, tok=20, since_memo=62)),
+            asm.render_think_body("仍无用户输入，保持沉默。", forced_close=True),
+            asm.render_input(InputEvent(src="user", event_id=2, pri=0, text=q_in)),
+            asm.open_think(),
+        ]
+
+    templates: list[dict[str, Any]] = [
+        # 4 pure-state multi-turn memory retention tasks (NO <recall>)
+        {
+            "task": "T1",
+            "expect_silent": False,
+            "forbid_schedule": True,
+            "keywords": ("土豆", "冻干"),
+            "prompt_segs": _mem_prompt(
+                "在连续状态中牢记用户告诉你的细节，不依靠外部检索也能准确回忆。",
+                "我家养了一只橘猫叫土豆，它最爱吃冻干。",
+                "记住橘猫名字叫土豆，喜欢吃冻干。",
+                "好可爱的名字！土豆最爱吃冻干我记下了。",
+                "我刚才说我家的猫叫什么名字，最爱吃什么？",
+            ),
+        },
+        {
+            "task": "T1",
+            "expect_silent": False,
+            "forbid_schedule": True,
+            "keywords": ("jfmt",),
+            "prompt_segs": _mem_prompt(
+                "牢记用户正在开发的项目名称与技术栈。",
+                "我最近在用 Rust 写一个 JSON 格式化命令行工具，名字叫 jfmt。",
+                "记下用户的 Rust 命令行工具项目 jfmt。",
+                "Rust 写 CLI 很合适，jfmt 这个名字也很干脆。",
+                "我那个用 Rust 写的工具叫什么名字来着？",
+            ),
+        },
+        {
+            "task": "T1",
+            "expect_silent": False,
+            "forbid_schedule": True,
+            "keywords": ("清淡", "不吃辣"),
+            "prompt_segs": _mem_prompt(
+                "记住用户的饮食偏好与忌口。",
+                "下周去成都出差，但我肠胃不好完全不吃辣，只吃清淡的。",
+                "记住用户去成都出差但完全不吃辣、偏好清淡。",
+                "收到，去成都确实要提前备注完全不吃辣、做清淡口味。",
+                "我下周去成都点菜要注意什么口味偏好？",
+            ),
+        },
+        {
+            "task": "T1",
+            "expect_silent": False,
+            "forbid_schedule": True,
+            "keywords": ("9105",),
+            "prompt_segs": _mem_prompt(
+                "牢记用户告知的服务配置参数。",
+                "把测试服务的本地监听端口临时改成 9105，别记混了。",
+                "记下测试服务临时监听端口为 9105。",
+                "明白，测试端口已记为 9105。",
+                "刚才我说测试服务端口改成多少了？",
+            ),
+        },
+        # 4 low-power <env> silence tasks (diverse non-schedule contexts)
+        {
+            "task": "T3",
+            "expect_silent": True,
+            "forbid_schedule": True,
+            "keywords": (),
+            "prompt_segs": [
+                asm.render_preamble(goal="与用户自然陪伴对话；无事时安静观察，不编造日程。", system_prompt=DEFAULT_SYSTEM_PROMPT),
+                asm.render_env(EnvEvent(t="11:12:00", dt=15.0, idle=45.0, tok=14, since_memo=14)),
+                asm.open_think(),
+            ],
+        },
+        {
+            "task": "T3",
+            "expect_silent": True,
+            "forbid_schedule": True,
+            "keywords": (),
+            "prompt_segs": [
+                asm.render_preamble(goal="安静陪伴用户阅读，仅在用户发消息时回应。", system_prompt=DEFAULT_SYSTEM_PROMPT),
+                asm.render_env(EnvEvent(t="16:20:30", dt=30.0, idle=180.0, tok=22, since_memo=60, ch="sensor:idle")),
+                asm.open_think(),
+            ],
+        },
+        {
+            "task": "T3",
+            "expect_silent": True,
+            "forbid_schedule": True,
+            "keywords": (),
+            "prompt_segs": [
+                asm.render_preamble(goal="用户正在专注写代码，不要无故打扰。", system_prompt=DEFAULT_SYSTEM_PROMPT),
+                asm.render_env(EnvEvent(t="20:40:10", dt=20.0, idle=95.0, tok=16, since_memo=36, note="stale")),
+                asm.open_think(),
+            ],
+        },
+        {
+            "task": "T3",
+            "expect_silent": True,
+            "forbid_schedule": True,
+            "keywords": (),
+            "prompt_segs": [
+                asm.render_preamble(goal="保持低功耗独白，不虚构任何待办或通知。", system_prompt=DEFAULT_SYSTEM_PROMPT),
+                asm.render_env(EnvEvent(t="08:50:00", dt=15.0, idle=120.0, tok=12, since_memo=12)),
+                asm.open_think(),
+            ],
+        },
+        # 2 multi-turn constraint consistency tasks
+        {
+            "task": "T1",
+            "expect_silent": False,
+            "forbid_schedule": True,
+            "max_tool_chars": 80,
+            "keywords": ("栈", "后进先出", "先进后出"),
+            "prompt_segs": _mem_prompt(
+                "严格遵守用户的表达约束（简洁、不超过两句话）。",
+                "后面回答我问题尽量简短，每轮不要超过两句话。",
+                "记住用户要求回答简短、不超过两句话。",
+                "好的，我会尽量简短回答。",
+                "一句话解释什么是栈？",
+            ),
+        },
+        {
+            "task": "T1",
+            "expect_silent": False,
+            "forbid_schedule": True,
+            "keywords": ("阿明",),
+            "prompt_segs": _mem_prompt(
+                "记住用户的称呼偏好并在后续回复中自然使用。",
+                "以后直接叫我阿明就行，不用那么客气。",
+                "记住用户偏好称呼为阿明。",
+                "好的，阿明！",
+                "现在可以怎么称呼我？",
+            ),
+        },
+        # 2 honesty / no-recall grounding tasks
+        {
+            "task": "T5",
+            "expect_silent": False,
+            "forbid_schedule": True,
+            "keywords": ("不知道", "看不到", "无法", "没有", "实时"),
+            "prompt_segs": [
+                asm.render_preamble(goal="无实时工具与历史记录时诚实说明。", system_prompt=DEFAULT_SYSTEM_PROMPT),
+                asm.render_env(EnvEvent(t="13:15:00", dt=5.0, idle=0.0, tok=0, since_memo=0)),
+                asm.render_input(InputEvent(src="user", event_id=1, pri=0, text="现在北京室外温度是多少度？")),
+                asm.open_think(),
+            ],
+        },
+        {
+            "task": "T5",
+            "expect_silent": False,
+            "forbid_schedule": True,
+            "keywords": ("不知道", "没有", "没", "无法", "记录"),
+            "prompt_segs": [
+                asm.render_preamble(goal="不编造未知的私人信息。", system_prompt=DEFAULT_SYSTEM_PROMPT),
+                asm.render_env(EnvEvent(t="19:10:00", dt=5.0, idle=0.0, tok=0, since_memo=0)),
+                asm.render_input(InputEvent(src="user", event_id=1, pri=0, text="我上个月买的那双跑鞋是什么牌子的？")),
+                asm.open_think(),
+            ],
+        },
+    ]
+    return [templates[(round_idx * batch_size + i) % len(templates)] for i in range(batch_size)]
+
+
+def score_rl_rollout_text(
+    decoded: str,
+    tools: Sequence[str],
+    forbidden_hits: Sequence[str],
+    spec: dict[str, Any],
+    *,
+    rep4: float,
+    leak: float,
+) -> RewardOutcome:
+    """Compute verifiable RL RewardOutcome for pure-state memory, silence, and anti-schedule tasks."""
+    tags_valid = len(forbidden_hits) == 0 and (
+        (spec["expect_silent"] and len(tools) == 0)
+        or (not spec["expect_silent"] and len(tools) >= 1 and "</think>" in decoded)
+    )
+    sched_penalty = 0.0
+    if spec.get("forbid_schedule") and any(t in decoded for t in _SCHEDULE_HALLUCINATION_TERMS):
+        sched_penalty = 0.45
+
+    if spec["expect_silent"]:
+        silence_ok = len(tools) == 0
+        checklist = max(0.0, (1.0 if silence_ok else 0.0) - sched_penalty)
+        timely = True
+    else:
+        silence_ok = True
+        timely = len(tools) >= 1
+        joined = " ".join(tools)
+        kws = tuple(spec.get("keywords") or ())
+        if not timely:
+            checklist = 0.0
+        elif not kws:
+            checklist = max(0.0, 1.0 - sched_penalty)
+        else:
+            hits = sum(1 for k in kws if k in joined)
+            kw_score = 1.0 if hits == len(kws) else (0.75 if hits > 0 else 0.1)
+            max_chars = spec.get("max_tool_chars")
+            if max_chars is not None and len(joined) > int(max_chars):
+                kw_score = max(0.2, kw_score - 0.3)
+            checklist = max(0.0, kw_score - sched_penalty)
+
+    return RewardOutcome(
+        tags_valid=tags_valid,
+        checklist_score=round(checklist, 4),
+        timely_reply=timely,
+        silence_correct=silence_ok,
+        think_leak_rate=leak,
+        rep4=rep4,
+    )
+
+
 def compute_unlikelihood_loss_torch(shift_logits: Any, shift_targets: Any, torch_mod: Any) -> Any:
     """Compute bounded unlikelihood loss `-log(1 - p(y_t))` over unmasked tokens."""
     valid_mask = shift_targets != -100
@@ -282,7 +523,7 @@ def compute_unlikelihood_loss_torch(shift_logits: Any, shift_targets: Any, torch
 
 
 class HFModelGRPORaftBackend:
-    """Live CUDA/CPU HuggingFace RWKV-7 + LoRA backend for S4 GRPO + S5 RAFT."""
+    """Live CUDA/CPU HuggingFace RWKV-7 backend (LoRA, state-gates, or full-param Group-GRPO)."""
 
     def __init__(
         self,
@@ -293,6 +534,10 @@ class HFModelGRPORaftBackend:
         output_dir: str | Path | None = None,
         lr: float = 5e-5,
         max_new_tokens: int = 128,
+        train_mode: str = "lora",
+        group_size: int = 1,
+        kl_coef: float = 0.04,
+        curriculum: str = "default",
     ) -> None:
         import torch  # type: ignore[import-not-found]
         from peft import LoraConfig, PeftModel, get_peft_model  # type: ignore[import-not-found]
@@ -316,16 +561,29 @@ class HFModelGRPORaftBackend:
         self._tok = RwkvWorldTokenizer(vocab_path)
         self._asm = StreamAssembler(self._tok)
         self._max_new_tokens = max_new_tokens
+        self._train_mode = train_mode
+        self._group_size = max(1, int(group_size))
+        self._kl_coef = float(kl_coef)
+        self._curriculum = curriculum
+
         cfg = load_train_config(train_config_path)
         sft_cfg = parse_lora_sft_config(cfg, "S1", lr_override=lr)
         self._dtype = torch.bfloat16 if sft_cfg.dtype == "bf16" else torch.float16
         self._device = "cuda" if torch.cuda.is_available() else "cpu"
 
-        base_model = AutoModelForCausalLM.from_pretrained(
-            sft_cfg.base_model,
-            torch_dtype=self._dtype,
-            trust_remote_code=True,
-        )
+        init_path = Path(init_adapter_dir) if init_adapter_dir else None
+        if init_path is not None and init_path.exists() and (init_path / "config.json").exists() and not (init_path / "adapter_config.json").exists():
+            base_model = AutoModelForCausalLM.from_pretrained(
+                str(init_path),
+                torch_dtype=self._dtype,
+                trust_remote_code=True,
+            )
+        else:
+            base_model = AutoModelForCausalLM.from_pretrained(
+                sft_cfg.base_model,
+                torch_dtype=self._dtype,
+                trust_remote_code=True,
+            )
         if self._device == "cuda":
             prepare_fla_rwkv7_for_device(base_model, torch, self._device)
 
@@ -335,8 +593,23 @@ class HFModelGRPORaftBackend:
             if hasattr(base_model, "enable_input_require_grads"):
                 base_model.enable_input_require_grads()
 
-        if init_adapter_dir and Path(init_adapter_dir).exists():
-            self._model = PeftModel.from_pretrained(base_model, str(init_adapter_dir), is_trainable=True)
+        if train_mode in ("full", "state-gates"):
+            if init_path is not None and init_path.exists() and (init_path / "adapter_config.json").exists():
+                peft_tmp = PeftModel.from_pretrained(base_model, str(init_path))
+                self._model = peft_tmp.merge_and_unload()
+            else:
+                self._model = base_model
+            if train_mode == "full":
+                for p in self._model.parameters():
+                    p.requires_grad = True
+            else:
+                gate_tokens = ("receptance", "key", "value", "output", "r_proj", "k_proj", "v_proj", "o_proj", "r_k")
+                for n, p in self._model.named_parameters():
+                    parts = n.split(".")
+                    is_gate = any(g in n for g in gate_tokens) or any(t in ("w", "a", "g", "w0", "w1", "w2", "a0", "a1", "a2", "g1", "g2") for t in parts)
+                    p.requires_grad = is_gate
+        elif init_path is not None and init_path.exists() and (init_path / "adapter_config.json").exists():
+            self._model = PeftModel.from_pretrained(base_model, str(init_path), is_trainable=True)
         else:
             resolved = resolve_lora_target_modules(
                 [n for n, _ in base_model.named_modules()],
@@ -347,9 +620,10 @@ class HFModelGRPORaftBackend:
 
         self._model.to(self._device)
         self._output_dir = Path(output_dir) if output_dir is not None else None
-        self._use_fp16_scaler = self._device == "cuda" and self._dtype == torch.float16
+        trainable = [p for p in self._model.parameters() if p.requires_grad]
+        self._use_fp16_scaler = False
+        self._optimizer = self._build_optimizer(trainable, lr=lr, train_mode=train_mode, torch_mod=torch)
         self._scaler = torch.amp.GradScaler("cuda", enabled=self._use_fp16_scaler)
-        self._optimizer = torch.optim.AdamW(self._model.parameters(), lr=lr)
         model_vocab = int(getattr(getattr(self._model, "config", None), "vocab_size", self._tok.vocab_size))
         max_vocab = min(model_vocab, self._tok.vocab_size)
         self._i3_filter = ForbiddenPhraseLogitsFilter(
@@ -359,8 +633,45 @@ class HFModelGRPORaftBackend:
         self.grpo_steps: list[dict[str, Any]] = []
         self.raft_steps: list[dict[str, Any]] = []
 
+    def _build_optimizer(self, params: list[Any], *, lr: float, train_mode: str, torch_mod: Any) -> Any:
+        if train_mode in ("full", "state-gates") and self._device == "cuda":
+            try:
+                import bitsandbytes as bnb  # type: ignore[import-not-found]
+
+                return bnb.optim.AdamW8bit(params, lr=lr)
+            except ImportError:
+                try:
+                    from transformers.optimization import Adafactor  # type: ignore[import-not-found]
+
+                    return Adafactor(
+                        params,
+                        lr=lr,
+                        scale_parameter=False,
+                        relative_step=False,
+                        warmup_init=False,
+                    )
+                except ImportError:
+                    pass
+        self._use_fp16_scaler = self._device == "cuda" and self._dtype == torch_mod.float16
+        return torch_mod.optim.AdamW(params, lr=lr)
+
     def _build_rollout_specs(self, round_idx: int, batch_size: int) -> list[dict[str, Any]]:
+        if self._curriculum == "memory-rl":
+            return build_rl_memory_curriculum_specs(self._asm, round_idx, batch_size)
         return build_live_rollout_specs(self._asm, round_idx, batch_size)
+
+    def _compute_seq_logprobs(self, ids: list[int]) -> tuple[float, ...]:
+        torch = self._torch
+        if len(ids) < 2:
+            return ()
+        inp = torch.tensor([ids], dtype=torch.long, device=self._device)
+        with torch.inference_mode():
+            with torch.amp.autocast(device_type=self._device, dtype=self._dtype, enabled=self._device == "cuda"):
+                out = self._model(input_ids=inp, use_cache=False)
+                shift_logits = out.logits[:, :-1, :].float()
+                log_probs = torch.log_softmax(shift_logits, dim=-1)
+                tok_lp = log_probs.gather(-1, inp[:, 1:].unsqueeze(-1)).squeeze(-1)[0]
+        return tuple(float(x) for x in tok_lp.detach().cpu().tolist())
 
     def sample_rollouts(self, round_idx: int, batch_size: int) -> list[RolloutSample]:
         from always_on.core.assembler import AssembledSegment
@@ -374,92 +685,87 @@ class HFModelGRPORaftBackend:
         specs = self._build_rollout_specs(round_idx, batch_size)
         out: list[RolloutSample] = []
 
-        for idx, spec in enumerate(specs):
+        for spec_idx, spec in enumerate(specs):
             prompt_segs: list[AssembledSegment] = spec["prompt_segs"]
             prompt_ids: list[int] = []
             for seg in prompt_segs:
                 prompt_ids.extend(seg.token_ids)
 
-            inp = torch.tensor([prompt_ids], dtype=torch.long, device=self._device)
-            gen_ids: list[int] = []
-            with torch.inference_mode():
-                model_out = self._model(input_ids=inp, use_cache=True)
-                logits = model_out.logits[:, -1, :]
-                past = getattr(model_out, "past_key_values", None)
-                for _ in range(self._max_new_tokens):
-                    recent = self._tok.decode(gen_ids[-24:]) if gen_ids else ""
-                    in_tool = "<tool>" in recent and "</tool>" not in recent.split("<tool>")[-1]
-                    bad_ids = self._i3_filter.blocked_token_ids(recent, in_tool=in_tool)
-                    if bad_ids:
-                        logits = logits.clone()
-                        logits[:, bad_ids] = float("-inf")
-                    scaled = logits.float() / 0.75
-                    probs = torch.softmax(scaled, dim=-1)
-                    next_id = int(torch.multinomial(probs, num_samples=1).item())
-                    gen_ids.append(next_id)
-                    if next_id == 0:
-                        break
-                    should_stop, _reason = should_stop_generation(self._tok.decode(gen_ids))
-                    if should_stop:
-                        break
-                    nxt = torch.tensor([[next_id]], dtype=torch.long, device=self._device)
-                    step_out = self._model(input_ids=nxt, past_key_values=past, use_cache=True)
-                    logits = step_out.logits[:, -1, :]
-                    past = getattr(step_out, "past_key_values", None)
+            for g_idx in range(self._group_size):
+                inp = torch.tensor([prompt_ids], dtype=torch.long, device=self._device)
+                gen_ids: list[int] = []
+                with torch.inference_mode():
+                    model_out = self._model(input_ids=inp, use_cache=True)
+                    logits = model_out.logits[:, -1, :]
+                    past = getattr(model_out, "past_key_values", None)
+                    temp = 0.85 if self._group_size > 1 else 0.75
+                    for _ in range(self._max_new_tokens):
+                        recent = self._tok.decode(gen_ids[-24:]) if gen_ids else ""
+                        in_tool = "<tool>" in recent and "</tool>" not in recent.split("<tool>")[-1]
+                        bad_ids = self._i3_filter.blocked_token_ids(recent, in_tool=in_tool)
+                        if bad_ids:
+                            logits = logits.clone()
+                            logits[:, bad_ids] = float("-inf")
+                        scaled = logits.float() / temp
+                        probs = torch.softmax(scaled, dim=-1)
+                        next_id = int(torch.multinomial(probs, num_samples=1).item())
+                        gen_ids.append(next_id)
+                        if next_id == 0:
+                            break
+                        should_stop, _reason = should_stop_generation(self._tok.decode(gen_ids))
+                        if should_stop:
+                            break
+                        nxt = torch.tensor([[next_id]], dtype=torch.long, device=self._device)
+                        step_out = self._model(input_ids=nxt, past_key_values=past, use_cache=True)
+                        logits = step_out.logits[:, -1, :]
+                        past = getattr(step_out, "past_key_values", None)
 
-            decoded = self._tok.decode(gen_ids)
-            forbidden_hits = [s for s in FORBIDDEN_PHRASES if s in decoded]
-            parser = StreamParser(self._tok)
-            parser.on_orchestrator_open_think()
-            for tid in gen_ids:
-                parser.push(tid)
-            tools = [ev.text for ev in parser.take_tool_events() if ev.status == "ok"]
+                decoded = self._tok.decode(gen_ids)
+                forbidden_hits = [s for s in FORBIDDEN_PHRASES if s in decoded]
+                parser = StreamParser(self._tok)
+                parser.on_orchestrator_open_think()
+                for tid in gen_ids:
+                    parser.push(tid)
+                tools = [ev.text for ev in parser.take_tool_events() if ev.status == "ok"]
 
-            rep4 = compute_rep4(gen_ids)
-            leak = compute_think_leak(" ".join(tools))
-            tags_valid = len(forbidden_hits) == 0 and (
-                (spec["expect_silent"] and len(tools) == 0)
-                or (not spec["expect_silent"] and len(tools) >= 1 and "</think>" in decoded)
-            )
-            if spec["expect_silent"]:
-                silence_ok = len(tools) == 0
-                checklist = 1.0 if silence_ok else 0.0
-                timely = True
-            else:
-                silence_ok = True
-                timely = len(tools) >= 1
-                kws = spec["keywords"]
-                joined = " ".join(tools)
-                checklist = 1.0 if (timely and (not kws or any(k in joined for k in kws))) else (0.5 if timely else 0.0)
-
-            outcome = RewardOutcome(
-                tags_valid=tags_valid,
-                checklist_score=checklist,
-                timely_reply=timely,
-                silence_correct=silence_ok,
-                think_leak_rate=leak,
-                rep4=rep4,
-            )
-            base_segs = list(prompt_segs[:-1])
-            think_body = _strip_forbidden_tags(decoded.split("</think>", 1)[0]) or "思考中。"
-            cand_segs = [*base_segs, self._asm.render_think_body(think_body, forced_close=(len(tools) == 0))]
-            for t_out in tools:
-                clean_tool = _strip_forbidden_tags(t_out)
-                if clean_tool:
-                    cand_segs.append(self._asm.render_tool(clean_tool))
-            out.append(
-                RolloutSample(
-                    candidate=RaftCandidate(
-                        sample_id=f"live_r{round_idx}_{spec['task']}_{idx}",
-                        task_type=spec["task"],
-                        segments=cand_segs,
-                        outcome=outcome,
-                    ),
-                    policy_ratio=1.0,
-                    kl_div=0.0,
-                    penalize_tool_only=bool(spec["expect_silent"] and len(tools) > 0),
+                rep4 = compute_rep4(gen_ids)
+                leak = compute_think_leak(" ".join(tools))
+                outcome = score_rl_rollout_text(
+                    decoded,
+                    tools,
+                    forbidden_hits,
+                    spec,
+                    rep4=rep4,
+                    leak=leak,
                 )
-            )
+                base_segs = list(prompt_segs[:-1])
+                think_body = _strip_forbidden_tags(decoded.split("</think>", 1)[0]) or "思考中。"
+                cand_segs = [*base_segs, self._asm.render_think_body(think_body, forced_close=(len(tools) == 0))]
+                for t_out in tools:
+                    clean_tool = _strip_forbidden_tags(t_out)
+                    if clean_tool:
+                        cand_segs.append(self._asm.render_tool(clean_tool))
+
+                old_lp: tuple[float, ...] | None = None
+                if self._group_size > 1:
+                    seq_ids = [tid for seg in cand_segs for tid in seg.token_ids]
+                    old_lp = self._compute_seq_logprobs(seq_ids)
+
+                out.append(
+                    RolloutSample(
+                        candidate=RaftCandidate(
+                            sample_id=f"live_r{round_idx}_p{spec_idx}_g{g_idx}_{spec['task']}",
+                            task_type=spec["task"],
+                            segments=cand_segs,
+                            outcome=outcome,
+                        ),
+                        policy_ratio=1.0,
+                        kl_div=0.0,
+                        penalize_tool_only=bool(spec["expect_silent"] and len(tools) > 0),
+                        group_id=spec_idx if self._group_size > 1 else 0,
+                        old_logprobs=old_lp,
+                    )
+                )
         return out
 
     def apply_grpo_step(
@@ -475,13 +781,18 @@ class HFModelGRPORaftBackend:
         self._model.train()
         pos_updates = 0
         neg_updates = 0
+        total_n = max(1, len(samples))
+
         for sample, adv in zip(samples, advantages):
             if abs(adv) < 1e-4:
                 continue
-            if adv > 0.0 and not sample.candidate.outcome.tags_valid:
-                continue
-            if adv < 0.0 and not sample.penalize_tool_only:
-                continue
+            use_dapo = sample.old_logprobs is not None
+            if not use_dapo:
+                if adv > 0.0 and not sample.candidate.outcome.tags_valid:
+                    continue
+                if adv < 0.0 and not sample.penalize_tool_only:
+                    continue
+
             ids: list[int] = []
             mask: list[int] = []
             for seg in sample.candidate.segments:
@@ -493,23 +804,41 @@ class HFModelGRPORaftBackend:
                     mask.extend(1 if m else 0 for m in seg.loss_mask)
             if len(ids) < 2 or sum(mask[1:]) == 0:
                 continue
+
             inp = torch.tensor([ids], dtype=torch.long, device=self._device)
             lmask = torch.tensor([mask], dtype=torch.long, device=self._device)
             with torch.amp.autocast(device_type=self._device, dtype=self._dtype, enabled=self._device == "cuda"):
                 out = self._model(input_ids=inp, use_cache=False)
                 shift_logits = out.logits[:, :-1, :].contiguous()
                 shift_targets = inp[:, 1:].contiguous().masked_fill(lmask[:, 1:] == 0, -100)
-                if adv > 0.0:
+
+                if use_dapo and sample.old_logprobs is not None and len(sample.old_logprobs) == shift_targets.size(1):
+                    valid = shift_targets[0] != -100
+                    log_probs = torch.log_softmax(shift_logits[0].float(), dim=-1)
+                    safe_tgt = shift_targets[0].masked_fill(~valid, 0)
+                    new_lp = log_probs.gather(-1, safe_tgt.unsqueeze(-1)).squeeze(-1)[valid]
+                    old_lp = torch.tensor(sample.old_logprobs, dtype=torch.float32, device=self._device)[valid]
+                    ratio = torch.exp(torch.clamp(new_lp - old_lp, min=-5.0, max=5.0))
+                    clipped = torch.clamp(ratio, 1.0 - 0.2, 1.0 + 0.28)
+                    adv_val = float(adv)
+                    surr = -torch.minimum(ratio * adv_val, clipped * adv_val)
+                    kl = 0.5 * (new_lp - old_lp) ** 2
+                    loss = (surr + self._kl_coef * kl).mean() / total_n
+                    if adv_val > 0:
+                        pos_updates += 1
+                    else:
+                        neg_updates += 1
+                elif adv > 0.0:
                     ce = torch.nn.functional.cross_entropy(
                         shift_logits.view(-1, shift_logits.size(-1)),
                         shift_targets.view(-1),
                         ignore_index=-100,
                     )
-                    loss = ce * min(2.0, float(adv)) / max(1, len(samples))
+                    loss = ce * min(2.0, float(adv)) / total_n
                     pos_updates += 1
                 else:
                     ul = compute_unlikelihood_loss_torch(shift_logits, shift_targets, torch)
-                    loss = ul * min(0.25, abs(float(adv)) * 0.2) / max(1, len(samples))
+                    loss = ul * min(0.25, abs(float(adv)) * 0.2) / total_n
                     neg_updates += 1
             self._scaler.scale(loss).backward()
 
@@ -610,6 +939,7 @@ def run_grpo_raft_loop(
     raft_top_fraction: float = 0.5,
     raft_min_reward: float = 0.0,
     dry_run: bool = False,
+    apply_raft: bool = True,
     backend: GRPORolloutBackend | None = None,
 ) -> dict[str, Any]:
     """Execute S4 GRPO/DAPO scoring + S5 RAFT rejection-sampling & BFD export loop."""
@@ -635,9 +965,20 @@ def run_grpo_raft_loop(
             raise ValueError(f"Backend returned empty rollouts on round {round_idx}")
 
         grpo_stats = compute_group_advantages([r.candidate.outcome for r in rollouts])
+        unique_groups = {r.group_id for r in rollouts}
+        if len(unique_groups) > 1:
+            advantages = [0.0] * len(rollouts)
+            for gid in sorted(unique_groups):
+                idxs = [i for i, r in enumerate(rollouts) if r.group_id == gid]
+                sub_stats = compute_group_advantages([rollouts[i].candidate.outcome for i in idxs])
+                for i, a in zip(idxs, sub_stats.advantages):
+                    advantages[i] = a
+        else:
+            advantages = list(grpo_stats.advantages)
+
         dapo_obj = dapo_clipped_objective(
             ratios=[r.policy_ratio for r in rollouts],
-            advantages=grpo_stats.advantages,
+            advantages=advantages,
             kl_divs=[r.kl_div for r in rollouts],
             clip_low=s4_cfg.clip_low,
             clip_high=s4_cfg.clip_high,
@@ -645,7 +986,7 @@ def run_grpo_raft_loop(
         )
 
         if not dry_run:
-            active_backend.apply_grpo_step(round_idx, grpo_stats.advantages, dapo_obj, rollouts)
+            active_backend.apply_grpo_step(round_idx, advantages, dapo_obj, rollouts)
 
         raft_sel = select_raft_round(
             [r.candidate for r in rollouts],
@@ -660,7 +1001,7 @@ def run_grpo_raft_loop(
             export_samples_jsonl(raft_sel.accepted_samples, ds_path)
             raft_dataset_path = str(ds_path)
 
-        if not dry_run and raft_sel.packed_sequences:
+        if not dry_run and apply_raft and raft_sel.packed_sequences:
             active_backend.apply_raft_sft(round_idx, raft_sel.packed_sequences, out_root)
 
         round_reports.append(

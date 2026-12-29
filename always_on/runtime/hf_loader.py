@@ -154,6 +154,71 @@ def load_hf_hub_worker(
     )
 
 
+def load_hf_model_or_adapter(
+    base_model_name: str,
+    adapter_dir: str | Path | None,
+    *,
+    dtype: Any,
+    device: str,
+    torch_mod: Any,
+    base_only: bool = False,
+) -> tuple[Any, str | None]:
+    """Load either a LoRA adapter over `base_model_name` or a full-parameter checkpoint directory."""
+    from transformers import AutoModelForCausalLM  # type: ignore[import-not-found]
+    from always_on.runtime.cuda_env import prepare_fla_rwkv7_for_device
+
+    try:
+        import fla  # type: ignore[import-not-found]  # noqa: F401
+    except ImportError:
+        pass
+
+    ckpt_path = Path(adapter_dir) if (not base_only and adapter_dir) else None
+    if ckpt_path is not None and ckpt_path.exists():
+        if (ckpt_path / "adapter_config.json").exists():
+            from peft import PeftModel  # type: ignore[import-not-found]
+
+            base_model = AutoModelForCausalLM.from_pretrained(
+                base_model_name,
+                torch_dtype=dtype,
+                trust_remote_code=True,
+            )
+            if device == "cuda":
+                prepare_fla_rwkv7_for_device(base_model, torch_mod, device)
+            model: Any = PeftModel.from_pretrained(base_model, str(ckpt_path))
+            used_ckpt: str | None = str(ckpt_path)
+        elif (ckpt_path / "config.json").exists():
+            model = AutoModelForCausalLM.from_pretrained(
+                str(ckpt_path),
+                torch_dtype=dtype,
+                trust_remote_code=True,
+            )
+            if device == "cuda":
+                prepare_fla_rwkv7_for_device(model, torch_mod, device)
+            used_ckpt = str(ckpt_path)
+        else:
+            model = AutoModelForCausalLM.from_pretrained(
+                base_model_name,
+                torch_dtype=dtype,
+                trust_remote_code=True,
+            )
+            if device == "cuda":
+                prepare_fla_rwkv7_for_device(model, torch_mod, device)
+            used_ckpt = None
+    else:
+        model = AutoModelForCausalLM.from_pretrained(
+            base_model_name,
+            torch_dtype=dtype,
+            trust_remote_code=True,
+        )
+        if device == "cuda":
+            prepare_fla_rwkv7_for_device(model, torch_mod, device)
+        used_ckpt = None
+
+    model.to(device)
+    model.eval()
+    return model, used_ckpt
+
+
 def run_worker_nll_parity(
     worker: ModelWorker,
     token_ids: Sequence[int],

@@ -399,38 +399,24 @@ def run_s0_and_o4_eval(
         worker = MockWorker(scripted_tokens=tok.encode(script), weight_sha="dry-run-rwkv7")
     else:
         import torch
-        from peft import PeftModel
-        from transformers import AutoModelForCausalLM
-
-        try:
-            import fla  # type: ignore[import-not-found]  # noqa: F401
-        except ImportError:
-            pass
+        from always_on.runtime.hf_loader import load_hf_model_or_adapter
 
         cfg = load_train_config(train_config_path)
         sft_cfg = parse_lora_sft_config(cfg, "S1")
         dtype = torch.bfloat16 if sft_cfg.dtype == "bf16" else torch.float16
         device = "cuda" if torch.cuda.is_available() else "cpu"
 
-        base_model = AutoModelForCausalLM.from_pretrained(
+        model, used_ckpt = load_hf_model_or_adapter(
             sft_cfg.base_model,
-            torch_dtype=dtype,
-            trust_remote_code=True,
+            adapter_dir,
+            dtype=dtype,
+            device=device,
+            torch_mod=torch,
+            base_only=base_only,
         )
-        if device == "cuda":
-            prepare_fla_rwkv7_for_device(base_model, torch, device)
+        adapter_sha = Path(used_ckpt).name if used_ckpt else ""
+        mode_label = f"adapter:{adapter_sha}" if used_ckpt else f"base_only:{sft_cfg.base_model}"
 
-        model: Any = base_model
-        adapter_sha = ""
-        if not base_only and adapter_dir and Path(adapter_dir).exists():
-            model = PeftModel.from_pretrained(base_model, str(adapter_dir))
-            adapter_sha = Path(adapter_dir).name
-            mode_label = f"adapter:{adapter_sha}"
-        else:
-            mode_label = f"base_only:{sft_cfg.base_model}"
-
-        model.to(device)
-        model.eval()
         worker = HFRwkv7Worker(
             model,
             tok,

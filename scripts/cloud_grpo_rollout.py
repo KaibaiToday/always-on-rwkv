@@ -36,6 +36,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--init-adapter", default=None)
     parser.add_argument("--vocab-path", default="assets/tokenizer/rwkv_vocab_v20230424.json")
     parser.add_argument("--lr", type=float, default=5e-5)
+    parser.add_argument("--train-mode", choices=["lora", "state-gates", "full"], default="lora")
+    parser.add_argument("--group-size", type=int, default=1)
+    parser.add_argument("--kl-coef", type=float, default=0.04)
+    parser.add_argument("--curriculum", choices=["default", "memory-rl"], default="default")
+    parser.add_argument("--no-raft", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--json-out", default=None)
     args = parser.parse_args(list(argv) if argv is not None else None)
@@ -59,6 +64,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 init_adapter_dir=args.init_adapter,
                 output_dir=out_dir,
                 lr=args.lr,
+                train_mode=args.train_mode,
+                group_size=args.group_size,
+                kl_coef=args.kl_coef,
+                curriculum=args.curriculum,
             )
         summary["grpo_raft"] = run_grpo_raft_loop(
             train_config_path=args.config,
@@ -68,6 +77,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             raft_top_fraction=args.raft_top_fraction,
             raft_min_reward=args.raft_min_reward,
             dry_run=args.dry_run,
+            apply_raft=not args.no_raft,
             backend=backend,
         )
 

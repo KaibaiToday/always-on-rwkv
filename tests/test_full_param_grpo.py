@@ -1,0 +1,114 @@
+"""Tests for low-power continuous cadence and Full-Param Multi-Turn Group-GRPO RL."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import time
+
+from always_on.core.assembler import StreamAssembler
+from always_on.core.rwkv_tokenizer import RwkvWorldTokenizer
+from always_on.runtime.live_demo import AlwaysOnLiveRuntime
+from always_on.runtime.worker import MockWorker
+from always_on.train.grpo_raft_engine import (
+    build_rl_memory_curriculum_specs,
+    score_rl_rollout_text,
+)
+from scripts.cloud_grpo_rollout import main as grpo_main
+
+ROOT = Path(__file__).resolve().parents[1]
+VOCAB = ROOT / "assets" / "tokenizer" / "rwkv_vocab_v20230424.json"
+
+
+def test_always_on_live_runtime_low_power_cadence_and_instant_wake(tmp_path: Path) -> None:
+    tok = RwkvWorldTokenizer(VOCAB)
+    worker = MockWorker(scripted_tokens=tok.encode("安静思考中。</think><tool>收到。</tool>"))
+    rt = AlwaysOnLiveRuntime(
+        worker=worker,
+        tokenizer=tok,
+        log_dir=tmp_path,
+        env_period_s=5.0,
+        step_sleep_s=0.005,
+        adaptive_cadence=True,
+        think_hz=20.0,
+        think_hz_idle=2.0,
+        idle_threshold_s=0.2,
+    )
+    rt.boot()
+    assert "活跃" in rt.ui_snapshot()["status_str"]
+
+    # Simulate idle beyond idle_threshold_s -> downshifts to low-power monologue (never halts)
+    rt.env_agg.last_input_ts = time.time() - 5.0
+    snap_idle = rt.ui_snapshot()
+    assert "低功耗独白" in snap_idle["status_str"]
+
+    # Start background loop, then wake immediately on user input
+    rt.start()
+    time.sleep(0.05)
+    assert rt.running is True
+    rt.submit_user_message("唤醒测试")
+    time.sleep(0.06)
+    rt.stop()
+    assert rt.preempt_count >= 1
+
+
+def test_rl_memory_curriculum_specs_and_anti_schedule_scoring() -> None:
+    tok = RwkvWorldTokenizer(VOCAB)
+    asm = StreamAssembler(tok)
+    specs = build_rl_memory_curriculum_specs(asm, round_idx=0, batch_size=12)
+    assert len(specs) == 12
+    assert sum(1 for s in specs if s["expect_silent"]) == 4
+    assert sum(1 for s in specs if s["task"] == "T1") == 6
+    assert sum(1 for s in specs if s["task"] == "T5") == 2
+
+    # Reward pure-state recall of cat name + favorite food
+    mem_spec = specs[0]
+    good_out = score_rl_rollout_text(
+        "我记得他的橘猫叫土豆，最爱吃冻干。</think><tool>你的猫叫土豆，最爱吃冻干！</tool>",
+        ["你的猫叫土豆，最爱吃冻干！"],
+        [],
+        mem_spec,
+        rep4=0.0,
+        leak=0.0,
+    )
+    bad_out = score_rl_rollout_text(
+        "我不记得了，顺便查看下一次提醒。</think><tool>我不清楚。</tool>",
+        ["我不清楚。"],
+        [],
+        mem_spec,
+        rep4=0.0,
+        leak=0.0,
+    )
+    assert good_out.checklist_score > bad_out.checklist_score
+    assert good_out.tags_valid is True
+
+    # Penalize hallucinated schedule talk on silence task
+    silent_spec = specs[4]
+    clean_silent = score_rl_rollout_text("用户在休息，安静陪伴。", [], [], silent_spec, rep4=0.0, leak=0.0)
+    sched_silent = score_rl_rollout_text("距离下一次提醒开会还有十分钟。", [], [], silent_spec, rep4=0.0, leak=0.0)
+    assert clean_silent.checklist_score == 1.0
+    assert sched_silent.checklist_score < clean_silent.checklist_score
+
+
+def test_cloud_grpo_rollout_full_param_dry_run(tmp_path: Path) -> None:
+    out_json = tmp_path / "rl_dry.json"
+    rc = grpo_main(
+        [
+            "--config",
+            str(ROOT / "configs" / "train_lora_l4.yaml"),
+            "--train-mode",
+            "full",
+            "--group-size",
+            "4",
+            "--curriculum",
+            "memory-rl",
+            "--no-raft",
+            "--output-dir",
+            str(tmp_path / "rl_dir"),
+            "--dry-run",
+            "--json-out",
+            str(out_json),
+        ]
+    )
+    assert rc == 0
+    assert json.loads(out_json.read_text(encoding="utf-8"))["dry_run"] is True

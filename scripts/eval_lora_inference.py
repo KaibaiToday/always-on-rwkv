@@ -120,39 +120,26 @@ def _load_eval_model(
 ) -> tuple[Any, str, str | None, str]:
     try:
         import torch
-        from transformers import AutoModelForCausalLM
-        from peft import PeftModel
     except ImportError as exc:
         raise SystemExit(
             f"Missing cloud GPU inference dependency ({exc}). Use --dry-run locally or install `.[cloud-gpu]`."
         ) from exc
 
-    try:
-        import fla  # type: ignore[import-not-found]  # noqa: F401
-    except ImportError:
-        pass
+    from always_on.runtime.hf_loader import load_hf_model_or_adapter
 
     cfg = load_train_config(train_config_path)
     sft_cfg = parse_lora_sft_config(cfg, "S1")
     dtype = torch.bfloat16 if sft_cfg.dtype == "bf16" else torch.float16
     device = "cuda" if torch.cuda.is_available() else "cpu"
 
-    base_model = AutoModelForCausalLM.from_pretrained(
+    model, used_adapter = load_hf_model_or_adapter(
         sft_cfg.base_model,
-        torch_dtype=dtype,
-        trust_remote_code=True,
+        adapter_dir,
+        dtype=dtype,
+        device=device,
+        torch_mod=torch,
+        base_only=base_only,
     )
-    if device == "cuda":
-        prepare_fla_rwkv7_for_device(base_model, torch, device)
-
-    model: Any = base_model
-    used_adapter: str | None = None
-    if not base_only and adapter_dir and Path(adapter_dir).exists():
-        model = PeftModel.from_pretrained(base_model, str(adapter_dir))
-        used_adapter = str(adapter_dir)
-
-    model.to(device)
-    model.eval()
     return model, sft_cfg.base_model, used_adapter, device
 
 

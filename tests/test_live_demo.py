@@ -24,9 +24,10 @@ def test_always_on_live_runtime_autonomous_ticks_and_preemption(tmp_path: Path) 
         worker=worker,
         tokenizer=tok,
         log_dir=tmp_path,
-        env_period_s=0.05,
-        snapshot_period_s=0.05,
+        env_period_s=0.15,
+        snapshot_period_s=0.15,
         step_sleep_s=0.005,
+        adaptive_cadence=False,
     )
     rt.boot()
     initial_stream = rt.raw_stream_text()
@@ -37,7 +38,7 @@ def test_always_on_live_runtime_autonomous_ticks_and_preemption(tmp_path: Path) 
 
     # Run autonomously without user input
     rt.start()
-    time.sleep(0.08)
+    time.sleep(0.18)
     snap_idle = rt.ui_snapshot()
     assert snap_idle["running"] is True
     assert rt.executive.state.step > 0
