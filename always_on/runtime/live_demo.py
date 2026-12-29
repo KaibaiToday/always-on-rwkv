@@ -83,6 +83,7 @@ class AlwaysOnLiveRuntime:
         think_hz: float = 12.0,
         think_hz_idle: float = 2.5,
         idle_threshold_s: float = 10.0,
+        allow_abort_injection: bool = False,
     ) -> None:
         self.worker = worker
         self.tokenizer = tokenizer
@@ -98,6 +99,7 @@ class AlwaysOnLiveRuntime:
         self.think_hz = float(think_hz)
         self.think_hz_idle = float(think_hz_idle)
         self.idle_threshold_s = float(idle_threshold_s)
+        self.allow_abort_injection = bool(allow_abort_injection)
 
         self._lock = threading.RLock()
         self._stop_event = threading.Event()
@@ -167,6 +169,7 @@ class AlwaysOnLiveRuntime:
             think_hz=self.think_hz,
             think_hz_idle=self.think_hz_idle,
             idle_threshold_s=self.idle_threshold_s,
+            allow_abort_injection=self.allow_abort_injection,
             surprise_gate=self.surprise_gate,
             memory_log=self.episodic_log,
             recall_engine=self.recall_engine if self.enable_recall else None,
@@ -186,6 +189,9 @@ class AlwaysOnLiveRuntime:
 
     def _sync_decoded_stream(self) -> None:
         token_log = self.executive._token_log
+        if len(token_log) < self._decoded_cursor:
+            self._decoded_chunks.append("\n── [STATE RESET] ──\n")
+            self._decoded_cursor = 0
         while self._decoded_cursor < len(token_log):
             ids = token_log[self._decoded_cursor]
             if ids:

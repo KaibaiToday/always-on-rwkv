@@ -65,6 +65,7 @@ class Executive:
         stream_log_path: str | Path | None = None,
         telemetry_logger: Any | None = None,
         budget_controller: Any | None = None,
+        allow_abort_injection: bool = True,
     ) -> None:
         self.worker = worker
         self.assembler = assembler
@@ -93,6 +94,7 @@ class Executive:
         self.stream_log_path = Path(stream_log_path) if stream_log_path is not None else None
         self.telemetry_logger = telemetry_logger
         self.budget_controller = budget_controller
+        self.allow_abort_injection = bool(allow_abort_injection)
 
         self.state: Any = worker.initial_state()
         self.goal: str = ""
@@ -324,8 +326,12 @@ class Executive:
         delivered: list[str] = []
         immunity_action: str | None = None
 
-        # 1. Abort overlong atomic segment (<tool> / <memo>)
-        if self.parser.in_atomic_segment() and self.parser.segment_token_count() >= self.max_tool_tokens:
+        # 1. Abort overlong atomic segment (<tool> / <memo>) only when enabled
+        if (
+            self.allow_abort_injection
+            and self.parser.in_atomic_segment()
+            and self.parser.segment_token_count() >= self.max_tool_tokens
+        ):
             self._prefill_segment(self.assembler.render_abort().token_ids)
             self.parser.on_abort()
             aborted = True

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import re
 import time
 
 from always_on.core.rwkv_tokenizer import RwkvWorldTokenizer
@@ -16,16 +17,18 @@ VOCAB = ROOT / "assets" / "tokenizer" / "rwkv_vocab_v20230424.json"
 
 def test_always_on_live_runtime_autonomous_ticks_and_preemption(tmp_path: Path) -> None:
     tok = RwkvWorldTokenizer(VOCAB)
-    # First 6 tokens: autonomous thinking; then after preemption: </think><tool>...</tool>
-    scripted = tok.encode("自发思考中") + tok.encode("收到抢占。</think><tool>已记住！</tool>")
+    # First tokens: varied autonomous thinking; then after preemption: </think><tool>...</tool>
+    scripted = tok.encode(
+        "正在安静思考当前环境与时间变化，观察周围状态并等待。继续留意周围动静与时间流逝，保持冷静。"
+    ) + tok.encode("收到抢占。</think><tool>已记住！</tool>")
     worker = MockWorker(scripted_tokens=scripted)
 
     rt = AlwaysOnLiveRuntime(
         worker=worker,
         tokenizer=tok,
         log_dir=tmp_path,
-        env_period_s=0.15,
-        snapshot_period_s=0.15,
+        env_period_s=0.08,
+        snapshot_period_s=0.08,
         step_sleep_s=0.005,
         adaptive_cadence=False,
     )
@@ -36,9 +39,11 @@ def test_always_on_live_runtime_autonomous_ticks_and_preemption(tmp_path: Path) 
     assert "<env " in initial_stream
     assert initial_stream.endswith("<think>")
 
-    # Run autonomously without user input
+    # Run autonomously without user input until at least 1 <env> tick fires
     rt.start()
-    time.sleep(0.18)
+    env_deadline = time.time() + 1.0
+    while rt.env_ticks < 1 and time.time() < env_deadline:
+        time.sleep(0.01)
     snap_idle = rt.ui_snapshot()
     assert snap_idle["running"] is True
     assert rt.executive.state.step > 0
@@ -67,8 +72,9 @@ def test_always_on_live_runtime_autonomous_ticks_and_preemption(tmp_path: Path) 
     assert "<recall " not in snap["raw_stream"]
     assert snap["recall_text"] == "（<recall> 检索已禁用）"
     assert "<|system|>" not in snap["think_text"]
-    assert "自发思考中" in snap["think_text"]
-    assert "收到抢占" in snap["think_text"]
+    joined_thoughts = re.sub(r"── \[[^\n]+\] ──\n?", "", snap["think_text"]).replace("\n", "")
+    assert "正在安静思考" in joined_thoughts
+    assert "收到抢占" in joined_thoughts
     assert "[input]" in snap["think_text"]
     assert "[PREEMPT]" in snap["logs_text"]
     assert "[TOOL_OUT]" in snap["logs_text"]

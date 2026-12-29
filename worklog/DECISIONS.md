@@ -93,3 +93,15 @@
 * **结论**：
   * `D010` 修复（`forced_close=True` + 零泄漏 `temporal_v3` + `should_stop_generation`）在 `327` 步收敛 SFT 上彻底验证生效：**沉默准确率从 `0.0` 恢复至 `1.0`**；
   * 2 轮 GRPO/RAFT 将 O4 记忆分数推过 `0.85`（`0.875 → STAY_L1_L2`），说明先 SFT 充分收敛、再做轻量定向 GRPO 是正确路线。后续可收紧 `concise` 长度与 `</think>` 后 `<input` 词表过滤，再冲刺 §10.4 全绿门禁。
+
+## D013 · 低功耗节律、全参数多轮记忆 Group-GRPO 实测与官方语料/`<abort>` 原则确立（2026-12-29）
+* **工程实现**：
+  1. **沉默即低功耗**（`always_on/runtime/live_demo.py`）：`AlwaysOnLiveRuntime` 接入 `Executive.current_think_hz` 自适应节律（活跃 `12Hz` → 闲置降频至 `2.5Hz` 低功耗独白，不休眠停流），新消息经 `_wake_event` 毫秒级唤醒。
+  2. **全参数 Group-GRPO**（`always_on/train/grpo_raft_engine.py`、`scripts/cloud_grpo_rollout.py`、`always_on/runtime/hf_loader.py`）：支持 `--train-mode full`（8-bit AdamW/Adafactor 解冻全部 1.52B 参数含 `w`/`a` 记忆门控）与 `--train-mode state-gates`、组内归一化 `group_size=4` DAPO 裁剪 + 二次 KL 锚定，以及去日程偏置的 12 项 `memory-rl` 课程。
+  3. **官方 RWKV/HF 语料适配与移除 `<abort/>` 主动阻断**：新增 `always_on/train/rwkv_corpus_adapter.py` 与 `scripts/adapt_rwkv_corpus.py`（支持 RWKV `User:/Assistant:` 与 HF `messages`/`conversations` 无泄漏转写）；`Executive` 新增 `allow_abort_injection` 且 `AlwaysOnLiveRuntime` 默认 `False`（`<abort/>` 视为临时妥协，由 RL 自然控制长度）。
+* **Colab L4 全参数 RL 实测结果**（`--train-mode full --curriculum memory-rl --group-size 4 --no-raft --rounds 4 --lr 1.5e-5` 从 `checkpoint-327` 合并热启，无 OOM）：
+  * **Round 0**：`mean_reward = 2.875`，`hard_gated_fraction = 0.0`（16/16 全部合法），`raft_accepted = 8/16`。
+  * **Round 1→3 策略偏移**：`hard_gated_fraction` 升至 `0.4375 → 1.0 → 1.0`，模型学会在静默路径写 `<memo>` 规避 `<tool>` 惩罚后，把 `<memo>` 泛化到所有输出，导致 `rl_eval_5suite` `tool_emit_rate = 0.0`、`rl_eval_s0_o4` `silence_correct_rate = 1.0` 但 `input_reply` 未开 `<tool>`。
+  * **纯状态无 `<recall>` 跨轮记忆验证**：在 `pure_state_memory_probes`（3 次 `<env>` 心跳间隔、无 `<recall>`）中，模型在内部准确回忆出 `"土豆，最爱吃冻干"`、`"jfmt"` 与 `"9105 记为临时测试端口"`，证实 1.5B RWKV 隐状态具备跨 `<env>` 保持细节的能力。
+  * **L4 Gradio 实测**（`https://a84643f6f151c9615d.gradio.live`）：`运行中 (Always-On) | step=378 | 节律=2.5Hz(低功耗独白) | speed=14.8 tok/s | <env>=1 | <tool>=0 | 免疫=OK`。
+* **下一步**：全参数 RL 需降学习率至 `3e-6` 并封堵“用 `<memo>` 替代 `<tool>`”的 reward hacking（对 `<memo>` 滥用施加严格门控），结合官方 RWKV 日常对话语料扩量重训。
