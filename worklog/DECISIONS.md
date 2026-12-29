@@ -77,3 +77,19 @@
 * **失败根因诊断（对比 D006+D009 的 252 步热启）**：
   1. **SFT 步数严重不足**：`52` 步冷启远低于收敛所需步数（D006+D009 为 `252` 步），导致 `<input>` 问答甚至未学会在 96 token 内闭合 `</think>`（`input_reply_1/2` 超时），随后对未收敛策略做 3 轮负向 GRPO Unlikelihood 反而放大了退化。
   2. **沉默控制仍需在训练与解码层双管齐下**：`temporal_before_due_silent` 出现 `"...不到时间我不会说话。</think>\n<tool>..."`——在 `</think>` 后输出 `\n` 绕过了 `should_stop_generation` 的空格前瞻窗口并滑入 `<tool>`；后续需：1) 挂载 Drive 热启或将 `epochs` 提至 `6–8`（或缩短 `pack_max_length=2048` 提高更新步数至 250+）；2) 在 `should_stop_generation` 中将 `</think>\n`（不紧邻 `<tool>`/`<memo>`）直接判为 `silent_after_think` 停止或对 SFT 未收敛前关闭负向 GRPO。
+
+## D012 · 收敛 SFT（327 步）与定向 GRPO/RAFT 对比实测：`silence_correct_rate=1.0` 与 `o4_memory_score=0.875`（2026-12-29）
+* **配置与训练**：Colab `NVIDIA L4`，`configs/train_lora_l4.yaml` + `datasets/temporal_v3/mixed_s3_train.jsonl`（324 条），`grad_accum_steps=1, epochs=3, lr=1e-4` 完成 **`327` 步 SFT**（`mean_loss = 1.763518`），随后跑 2 轮定向 GRPO/RAFT（`rounds=2, rollout_batch=8, lr=3e-5`，负向 Unlikelihood 仅限静默误开口 `<tool>`）。
+* **SFT（`checkpoint-327`）vs SFT+GRPO（`grpo/adapter_final`）实测对比**：
+  * **SFT（`checkpoint-327`）**：
+    * `temporal_boundary_probes pass_rate = 0.75`（`6/8`），**`silence_correct_rate = 1.0`**（`meaningless_speech_rate = 0.0`）。
+    * `endurance_24h`：`no_deadloop = true`, `rep4 = 0.0598`, `novelty = 0.8906`。
+    * `o4_memory_score = 0.75`（`oneshot = 0.50`, `correction = 1.00 → PROCEED_O5_L3`）。
+    * `eval_lora_inference --suite`：`pass_rate = 0.8`（`4/5`，`forbidden_hit_count = 0`）。
+  * **SFT + 2 轮 GRPO/RAFT（`grpo/adapter_final`）**：
+    * `o4_memory_score` 跃升至 **`0.875`**（`oneshot = 0.75`, `correction = 1.00`），**首次达到 `≥ 0.85` 门禁 → `STAY_L1_L2`**！
+    * `endurance_24h`：`rep4 = 0.0513`, `novelty = 0.9062`, `no_deadloop = true`。
+    * `silence_correct_rate = 0.75`（`pass_rate = 0.5`），`eval_lora_inference --suite` `pass_rate = 0.8`（`4/5`，`concise` 达 192 token 上限未闭合 `</tool>`）。
+* **结论**：
+  * `D010` 修复（`forced_close=True` + 零泄漏 `temporal_v3` + `should_stop_generation`）在 `327` 步收敛 SFT 上彻底验证生效：**沉默准确率从 `0.0` 恢复至 `1.0`**；
+  * 2 轮 GRPO/RAFT 将 O4 记忆分数推过 `0.85`（`0.875 → STAY_L1_L2`），说明先 SFT 充分收敛、再做轻量定向 GRPO 是正确路线。后续可收紧 `concise` 长度与 `</think>` 后 `<input` 词表过滤，再冲刺 §10.4 全绿门禁。

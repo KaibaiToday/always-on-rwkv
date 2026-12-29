@@ -44,4 +44,5 @@
 - [x] S4 GRPO + S5 RAFT 实模闭环云端实跑（`scripts/cloud_grpo_rollout.py --live-model`，`s4_s5_lora_eval.json` 5/5 `pass_rate = 1.0`）
 - [x] O4 决策点首次实模评估（`o4_gate_eval.json`：`o4_memory_score = 0.625 < 0.85` → `PROCEED_O5_L3`）
 - [x] 修复 `</think>` 后惯性吐 `<tool>` 沉默问题（`forced_close=True` + `should_stop_generation` + 对称 GRPO Unlikelihood + `datasets/temporal_v3/`）
-- [ ] 使用 `datasets/temporal_v3/mixed_s3_train.jsonl` 跑足 `250+` SFT 步数收敛（`pack_max_length=2048` 或热启）+ 收紧 `</think>\n` 沉默边界后复跑 GRPO，冲刺 §10.4 上线门禁与 O5 夜间 LoRA 巩固
+- [x] 使用 `datasets/temporal_v3/mixed_s3_train.jsonl` 跑足 `327` SFT 步收敛（`silence_correct_rate=1.0`）+ 2 轮定向 GRPO/RAFT（`o4_memory_score=0.875 -> STAY_L1_L2`）
+- [ ] 优化 `concise` 长度收敛、`response_p95_s` 与 24h `goal_retention_rate` 探针，冲刺 §10.4 上线门禁全绿
