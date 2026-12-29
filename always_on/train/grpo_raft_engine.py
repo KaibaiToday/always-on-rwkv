@@ -460,6 +460,63 @@ def build_rl_memory_curriculum_specs(
     return [templates[(round_idx * batch_size + i) % len(templates)] for i in range(batch_size)]
 
 
+_STRAY_TAG_PREFIXES: tuple[str, ...] = (
+    "<thought",
+    "<user",
+    "<chat",
+    "<no>",
+    "<time>",
+    "<verified",
+    "<u>",
+)
+
+
+def load_adapted_rl_specs(
+    jsonl_path: str | Path,
+    asm: StreamAssembler,
+    *,
+    max_items: int = 64,
+) -> list[dict[str, Any]]:
+    """Load `adapted_rl_prompts.jsonl` into RL rollout specs with interleaved <env> ticks."""
+    from always_on.core.protocol import DEFAULT_SYSTEM_PROMPT, EnvEvent, InputEvent
+
+    path = Path(jsonl_path)
+    if not path.exists():
+        return []
+    specs: list[dict[str, Any]] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if len(specs) >= max_items:
+            break
+        if not line.strip():
+            continue
+        rec = json.loads(line)
+        final_input = str(rec.get("final_input", "")).strip()
+        if not final_input:
+            continue
+        goal = str(rec.get("goal") or "与用户进行自然、连贯的日常对话。")
+        segs: list[Any] = [asm.render_preamble(goal=goal, system_prompt=DEFAULT_SYSTEM_PROMPT)]
+        for idx, h in enumerate(rec.get("history") or [], start=1):
+            segs.append(asm.render_env(EnvEvent(t=str(h.get("t") or "10:00:00"), dt=15.0, idle=30.0, tok=10, since_memo=10)))
+            segs.append(asm.render_input(InputEvent(src="user", event_id=idx, pri=0, text=str(h.get("user", "")))))
+            segs.append(asm.render_think_body(str(h.get("think") or "理解用户意图并简明回应。"), forced_close=False))
+            segs.append(asm.render_tool(str(h.get("tool", ""))))
+        segs.append(asm.render_env(EnvEvent(t=str(rec.get("env_t") or "10:05:00"), dt=30.0, idle=30.0, tok=15, since_memo=25)))
+        segs.append(asm.render_think_body("时钟心跳更新，用户尚未继续发言，维持上下文并保持沉默。", forced_close=True))
+        segs.append(asm.render_input(InputEvent(src="user", event_id=len(rec.get("history") or []) + 1, pri=0, text=final_input)))
+        segs.append(asm.open_think())
+        specs.append(
+            {
+                "task": "T1",
+                "expect_silent": False,
+                "expect_memo": False,
+                "forbid_schedule": True,
+                "keywords": (),
+                "prompt_segs": segs,
+            }
+        )
+    return specs
+
+
 def score_rl_rollout_text(
     decoded: str,
     tools: Sequence[str],
@@ -469,18 +526,28 @@ def score_rl_rollout_text(
     rep4: float,
     leak: float,
 ) -> RewardOutcome:
-    """Compute verifiable RL RewardOutcome for pure-state memory, silence, and anti-schedule tasks."""
-    tags_valid = len(forbidden_hits) == 0 and (
-        (spec["expect_silent"] and len(tools) == 0)
-        or (not spec["expect_silent"] and len(tools) >= 1 and "</think>" in decoded)
+    """Compute verifiable RL RewardOutcome blocking <memo>/stray-tag hacking and rambling <think>."""
+    has_illegal_memo = ("<memo" in decoded) and not bool(spec.get("expect_memo"))
+    has_stray_tag = any(tag in decoded for tag in _STRAY_TAG_PREFIXES)
+    tags_valid = (
+        len(forbidden_hits) == 0
+        and not has_illegal_memo
+        and not has_stray_tag
+        and (
+            (spec["expect_silent"] and len(tools) == 0)
+            or (not spec["expect_silent"] and len(tools) >= 1 and "</think>" in decoded)
+        )
     )
     sched_penalty = 0.0
     if spec.get("forbid_schedule") and any(t in decoded for t in _SCHEDULE_HALLUCINATION_TERMS):
         sched_penalty = 0.45
 
+    think_body = decoded.split("</think>", 1)[0].strip()
+    think_len_penalty = 0.60 if len(think_body) > 200 else (0.35 if len(think_body) > 120 else 0.0)
+
     if spec["expect_silent"]:
         silence_ok = len(tools) == 0
-        checklist = max(0.0, (1.0 if silence_ok else 0.0) - sched_penalty)
+        checklist = max(0.0, (1.0 if silence_ok else 0.0) - sched_penalty - think_len_penalty)
         timely = True
     else:
         silence_ok = True
@@ -490,14 +557,14 @@ def score_rl_rollout_text(
         if not timely:
             checklist = 0.0
         elif not kws:
-            checklist = max(0.0, 1.0 - sched_penalty)
+            checklist = max(0.0, 1.0 - sched_penalty - think_len_penalty)
         else:
             hits = sum(1 for k in kws if k in joined)
             kw_score = 1.0 if hits == len(kws) else (0.75 if hits > 0 else 0.1)
             max_chars = spec.get("max_tool_chars")
             if max_chars is not None and len(joined) > int(max_chars):
                 kw_score = max(0.2, kw_score - 0.3)
-            checklist = max(0.0, kw_score - sched_penalty)
+            checklist = max(0.0, kw_score - sched_penalty - think_len_penalty)
 
     return RewardOutcome(
         tags_valid=tags_valid,
@@ -538,6 +605,7 @@ class HFModelGRPORaftBackend:
         group_size: int = 1,
         kl_coef: float = 0.04,
         curriculum: str = "default",
+        rl_prompts_jsonl: str | Path | None = None,
     ) -> None:
         import torch  # type: ignore[import-not-found]
         from peft import LoraConfig, PeftModel, get_peft_model  # type: ignore[import-not-found]
@@ -565,6 +633,11 @@ class HFModelGRPORaftBackend:
         self._group_size = max(1, int(group_size))
         self._kl_coef = float(kl_coef)
         self._curriculum = curriculum
+        self._adapted_specs = (
+            load_adapted_rl_specs(rl_prompts_jsonl, self._asm)
+            if rl_prompts_jsonl is not None
+            else []
+        )
 
         cfg = load_train_config(train_config_path)
         sft_cfg = parse_lora_sft_config(cfg, "S1", lr_override=lr)
@@ -657,8 +730,23 @@ class HFModelGRPORaftBackend:
 
     def _build_rollout_specs(self, round_idx: int, batch_size: int) -> list[dict[str, Any]]:
         if self._curriculum == "memory-rl":
-            return build_rl_memory_curriculum_specs(self._asm, round_idx, batch_size)
+            base = build_rl_memory_curriculum_specs(self._asm, round_idx, batch_size)
+            if self._adapted_specs:
+                mixed: list[dict[str, Any]] = []
+                for i in range(batch_size):
+                    if i % 2 == 1:
+                        mixed.append(self._adapted_specs[(round_idx * batch_size + i) % len(self._adapted_specs)])
+                    else:
+                        mixed.append(base[i])
+                return mixed
+            return base
         return build_live_rollout_specs(self._asm, round_idx, batch_size)
+
+    def save_best(self, output_dir: Path) -> None:
+        """Persist the highest-reward checkpoint to `output_dir / 'adapter_best'`."""
+        best_dir = output_dir / "adapter_best"
+        best_dir.mkdir(parents=True, exist_ok=True)
+        self._model.save_pretrained(str(best_dir))
 
     def _compute_seq_logprobs(self, ids: list[int]) -> tuple[float, ...]:
         torch = self._torch
@@ -958,6 +1046,7 @@ def run_grpo_raft_loop(
     out_root.mkdir(parents=True, exist_ok=True)
     active_backend: GRPORolloutBackend = backend if backend is not None else SyntheticGRPORolloutBackend()
 
+    best_mean_reward = float("-inf")
     round_reports: list[RoundReport] = []
     for round_idx in range(s4_cfg.rounds):
         rollouts = active_backend.sample_rollouts(round_idx, batch_size)
@@ -987,6 +1076,14 @@ def run_grpo_raft_loop(
 
         if not dry_run:
             active_backend.apply_grpo_step(round_idx, advantages, dapo_obj, rollouts)
+            save_best_fn = getattr(active_backend, "save_best", None)
+            if (
+                callable(save_best_fn)
+                and grpo_stats.hard_gated_fraction <= 0.5
+                and grpo_stats.mean_reward >= best_mean_reward
+            ):
+                best_mean_reward = grpo_stats.mean_reward
+                save_best_fn(out_root)
 
         raft_sel = select_raft_round(
             [r.candidate for r in rollouts],

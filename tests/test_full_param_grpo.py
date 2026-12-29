@@ -12,8 +12,10 @@ from always_on.runtime.live_demo import AlwaysOnLiveRuntime
 from always_on.runtime.worker import MockWorker
 from always_on.train.grpo_raft_engine import (
     build_rl_memory_curriculum_specs,
+    load_adapted_rl_specs,
     score_rl_rollout_text,
 )
+from scripts.adapt_rwkv_corpus import main as adapt_main
 from scripts.cloud_grpo_rollout import main as grpo_main
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -88,6 +90,25 @@ def test_rl_memory_curriculum_specs_and_anti_schedule_scoring() -> None:
     sched_silent = score_rl_rollout_text("距离下一次提醒开会还有十分钟。", [], [], silent_spec, rep4=0.0, leak=0.0)
     assert clean_silent.checklist_score == 1.0
     assert sched_silent.checklist_score < clean_silent.checklist_score
+
+    # Block <memo> reward hacking, stray tags, and rambling <think>
+    memo_hack = score_rl_rollout_text("安静。</think><memo>待办: 1</memo>", [], [], silent_spec, rep4=0.0, leak=0.0)
+    assert memo_hack.tags_valid is False
+    stray_hack = score_rl_rollout_text("思考。</think><thought>继续想</thought>", [], [], silent_spec, rep4=0.0, leak=0.0)
+    assert stray_hack.tags_valid is False
+    rambling = score_rl_rollout_text("字" * 160 + "。</think><tool>你的猫叫土豆，最爱吃冻干。</tool>", ["你的猫叫土豆，最爱吃冻干。"], [], mem_spec, rep4=0.0, leak=0.0)
+    assert rambling.checklist_score < good_out.checklist_score
+
+
+def test_load_adapted_rl_specs_roundtrip(tmp_path: Path) -> None:
+    tok = RwkvWorldTokenizer(VOCAB)
+    asm = StreamAssembler(tok)
+    adapt_dir = tmp_path / "adapted"
+    assert adapt_main(["--output-dir", str(adapt_dir), "--vocab-path", str(VOCAB), "--dry-run"]) == 0
+    loaded = load_adapted_rl_specs(adapt_dir / "adapted_rl_prompts.jsonl", asm, max_items=10)
+    assert len(loaded) == 2
+    assert loaded[0]["expect_silent"] is False
+    assert loaded[0]["expect_memo"] is False
 
 
 def test_cloud_grpo_rollout_full_param_dry_run(tmp_path: Path) -> None:

@@ -40,6 +40,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--group-size", type=int, default=1)
     parser.add_argument("--kl-coef", type=float, default=0.04)
     parser.add_argument("--curriculum", choices=["default", "memory-rl"], default="default")
+    parser.add_argument("--rl-prompts-jsonl", default=None)
     parser.add_argument("--no-raft", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--json-out", default=None)
@@ -68,6 +69,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 group_size=args.group_size,
                 kl_coef=args.kl_coef,
                 curriculum=args.curriculum,
+                rl_prompts_jsonl=args.rl_prompts_jsonl,
             )
         summary["grpo_raft"] = run_grpo_raft_loop(
             train_config_path=args.config,
