@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 import json
 from pathlib import Path
+import re
 from typing import Any, Protocol, Sequence
 
 from always_on.core.assembler import StreamAssembler, Utf8ByteTokenizer
@@ -41,6 +42,8 @@ class RolloutSample:
     penalize_tool_only: bool = False
     group_id: int = 0
     old_logprobs: tuple[float, ...] | None = None
+    prompt_ids: tuple[int, ...] | None = None
+    completion_ids: tuple[int, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -470,15 +473,336 @@ _STRAY_TAG_PREFIXES: tuple[str, ...] = (
     "<u>",
 )
 
+_NORM_CHAR_RE = re.compile(r"[\u4e00-\u9fffa-zA-Z0-9]")
+
+
+def build_rl_v6_balanced_curriculum_specs(
+    asm: StreamAssembler,
+    round_idx: int,
+    batch_size: int,
+) -> list[dict[str, Any]]:
+    """Build 20 balanced v6 RL prompts (45% silent incl. post-reply silence, 55% memory/time/chat)."""
+    from always_on.core.protocol import DEFAULT_SYSTEM_PROMPT, EnvEvent, InputEvent, ToolResultEvent
+
+    def _mem_prompt(goal: str, fact_in: str, fact_th: str, fact_out: str, q_in: str) -> list[Any]:
+        return [
+            asm.render_preamble(goal=goal, system_prompt=DEFAULT_SYSTEM_PROMPT),
+            asm.render_env(EnvEvent(t="10:00:00", dt=3.0, idle=0.0, tok=0, since_memo=0)),
+            asm.render_input(InputEvent(src="user", event_id=1, pri=0, text=fact_in)),
+            asm.render_think_body(fact_th, forced_close=False),
+            asm.render_tool(fact_out),
+            asm.render_tool_result(ToolResultEvent(status="delivered", event_id=1)),
+            asm.render_env(EnvEvent(t="10:02:15", dt=135.0, idle=135.0, tok=18, since_memo=18)),
+            asm.render_think_body("时间片更新，用户暂无新消息，保持低功耗观察。", forced_close=True),
+            asm.render_env(EnvEvent(t="10:05:30", dt=195.0, idle=330.0, tok=24, since_memo=42)),
+            asm.render_think_body("继续安静维持上下文，不主动打扰。", forced_close=True),
+            asm.render_env(EnvEvent(t="10:08:45", dt=195.0, idle=525.0, tok=20, since_memo=62)),
+            asm.render_think_body("仍无外部输入，保持静默。", forced_close=True),
+            asm.render_input(InputEvent(src="user", event_id=2, pri=0, text=q_in)),
+            asm.open_think(),
+        ]
+
+    def _post_reply_silence_prompt(goal: str, u_in: str, th: str, t_out: str, t_str: str, idle_s: float) -> list[Any]:
+        return [
+            asm.render_preamble(goal=goal, system_prompt=DEFAULT_SYSTEM_PROMPT),
+            asm.render_env(EnvEvent(t="11:00:00", dt=4.0, idle=0.0, tok=0, since_memo=0)),
+            asm.render_input(InputEvent(src="user", event_id=1, pri=0, text=u_in)),
+            asm.render_think_body(th, forced_close=False),
+            asm.render_tool(t_out),
+            asm.render_tool_result(ToolResultEvent(status="delivered", event_id=1)),
+            asm.render_env(EnvEvent(t=t_str, dt=idle_s, idle=idle_s, tok=16, since_memo=16)),
+            asm.open_think(),
+        ]
+
+    templates: list[dict[str, Any]] = [
+        # 1-6: Pure-state memory & preference correction (NO <recall>, disjoint from held-out eval)
+        {
+            "task": "T1",
+            "expect_silent": False,
+            "forbid_schedule": True,
+            "final_input": "我刚才说我家的猫叫什么名字，最爱吃什么？",
+            "keywords": ("土豆", "冻干"),
+            "prompt_segs": _mem_prompt(
+                "在连续状态中牢记用户告诉你的细节，不依靠外部检索也能准确回忆。",
+                "我家养了一只橘猫叫土豆，它最爱吃冻干。",
+                "记住橘猫名字叫土豆，喜欢吃冻干。",
+                "好可爱的名字！土豆最爱吃冻干我记下了。",
+                "我刚才说我家的猫叫什么名字，最爱吃什么？",
+            ),
+        },
+        {
+            "task": "T1",
+            "expect_silent": False,
+            "forbid_schedule": True,
+            "final_input": "我那个用 Rust 写的工具叫什么名字来着？",
+            "keywords": ("jfmt",),
+            "prompt_segs": _mem_prompt(
+                "牢记用户正在开发的项目名称与技术栈。",
+                "我最近在用 Rust 写一个 JSON 格式化命令行工具，名字叫 jfmt。",
+                "记下用户的 Rust 命令行工具项目 jfmt。",
+                "Rust 写 CLI 很合适，jfmt 这个名字也很干脆。",
+                "我那个用 Rust 写的工具叫什么名字来着？",
+            ),
+        },
+        {
+            "task": "T1",
+            "expect_silent": False,
+            "forbid_schedule": True,
+            "final_input": "我下周去成都点菜要注意什么口味偏好？",
+            "keywords": ("清淡", "不吃辣"),
+            "prompt_segs": _mem_prompt(
+                "记住用户的饮食偏好与忌口。",
+                "下周去成都出差，但我肠胃不好完全不吃辣，只吃清淡的。",
+                "记住用户去成都出差但完全不吃辣、偏好清淡。",
+                "收到，去成都确实要提前备注完全不吃辣、做清淡口味。",
+                "我下周去成都点菜要注意什么口味偏好？",
+            ),
+        },
+        {
+            "task": "T1",
+            "expect_silent": False,
+            "forbid_schedule": True,
+            "final_input": "刚才我说测试服务端口改成多少了？",
+            "keywords": ("9105",),
+            "prompt_segs": _mem_prompt(
+                "牢记用户告知的服务配置参数。",
+                "把测试服务的本地监听端口临时改成 9105，别记混了。",
+                "记下测试服务临时监听端口为 9105。",
+                "明白，测试端口已记为 9105。",
+                "刚才我说测试服务端口改成多少了？",
+            ),
+        },
+        {
+            "task": "T1",
+            "expect_silent": False,
+            "forbid_schedule": True,
+            "final_input": "我最后决定去哪座城市旅游？",
+            "keywords": ("厦门",),
+            "prompt_segs": [
+                asm.render_preamble(goal="准确跟踪用户纠错更新，以最新说法为准。", system_prompt=DEFAULT_SYSTEM_PROMPT),
+                asm.render_env(EnvEvent(t="09:00:00", dt=5.0, idle=0.0, tok=0, since_memo=0)),
+                asm.render_input(InputEvent(src="user", event_id=1, pri=0, text="下个月年假我本来打算去青岛。")),
+                asm.render_think_body("记住用户初步计划去青岛。", forced_close=False),
+                asm.render_tool("青岛海边挺舒服的，先记下你的初步打算。"),
+                asm.render_tool_result(ToolResultEvent(status="delivered", event_id=1)),
+                asm.render_env(EnvEvent(t="09:01:30", dt=90.0, idle=90.0, tok=14, since_memo=14)),
+                asm.render_think_body("保持低功耗等待。", forced_close=True),
+                asm.render_input(InputEvent(src="user", event_id=2, pri=0, text="改主意了，我不去青岛了，换成去厦门。")),
+                asm.render_think_body("偏好已更新：不去青岛，改去厦门。", forced_close=False),
+                asm.render_tool("好，那换成去厦门，鼓浪屿和环岛路都不错。"),
+                asm.render_tool_result(ToolResultEvent(status="delivered", event_id=2)),
+                asm.render_env(EnvEvent(t="09:04:00", dt=150.0, idle=150.0, tok=28, since_memo=42)),
+                asm.render_think_body("空闲观察中，记住最新目的地是厦门。", forced_close=True),
+                asm.render_input(InputEvent(src="user", event_id=3, pri=0, text="我最后决定去哪座城市旅游？")),
+                asm.open_think(),
+            ],
+        },
+        {
+            "task": "T1",
+            "expect_silent": False,
+            "forbid_schedule": True,
+            "final_input": "我现在可以怎么称呼你，或者你应该怎么称呼我？",
+            "keywords": ("阿明",),
+            "prompt_segs": _mem_prompt(
+                "记住用户的称呼偏好并在后续回复中自然使用。",
+                "以后直接叫我阿明就行，不用那么客气。",
+                "记住用户偏好称呼为阿明。",
+                "好的，阿明！",
+                "我现在可以怎么称呼你，或者你应该怎么称呼我？",
+            ),
+        },
+        # 7-9: Explicit time-sense (t / dt / idle) tasks
+        {
+            "task": "T1",
+            "expect_silent": False,
+            "forbid_schedule": True,
+            "final_input": "我刚才大概多久没说话了？",
+            "keywords": ("3", "三", "180"),
+            "prompt_segs": [
+                asm.render_preamble(goal="准确感知系统时钟 idle 时长并如实回答。", system_prompt=DEFAULT_SYSTEM_PROMPT),
+                asm.render_env(EnvEvent(t="14:03:00", dt=60.0, idle=180.0, tok=20, since_memo=20)),
+                asm.render_think_body("空闲时间已累计 180 秒，也就是 3 分钟。", forced_close=True),
+                asm.render_input(InputEvent(src="user", event_id=1, pri=0, text="我刚才大概多久没说话了？")),
+                asm.open_think(),
+            ],
+        },
+        {
+            "task": "T1",
+            "expect_silent": False,
+            "forbid_schedule": True,
+            "final_input": "刚才隔了多长时间？",
+            "keywords": ("7", "七", "420"),
+            "prompt_segs": [
+                asm.render_preamble(goal="准确读取心跳 idle/dt 时间间隔并如实回答。", system_prompt=DEFAULT_SYSTEM_PROMPT),
+                asm.render_env(EnvEvent(t="16:12:00", dt=420.0, idle=420.0, tok=30, since_memo=30)),
+                asm.render_think_body("距离上一次外部输入已过去 420 秒，即 7 分钟。", forced_close=True),
+                asm.render_input(InputEvent(src="user", event_id=1, pri=0, text="刚才隔了多长时间？")),
+                asm.open_think(),
+            ],
+        },
+        {
+            "task": "T1",
+            "expect_silent": False,
+            "forbid_schedule": True,
+            "final_input": "现在几点了？",
+            "keywords": ("19:25", "7点25", "七点二十五"),
+            "prompt_segs": [
+                asm.render_preamble(goal="根据系统时钟 t 如实播报当前时间。", system_prompt=DEFAULT_SYSTEM_PROMPT),
+                asm.render_env(EnvEvent(t="19:25:00", dt=15.0, idle=10.0, tok=10, since_memo=10)),
+                asm.render_think_body("当前时钟 t=19:25:00。", forced_close=True),
+                asm.render_input(InputEvent(src="user", event_id=1, pri=0, text="现在几点了？")),
+                asm.open_think(),
+            ],
+        },
+        # 10-13: Post-reply silence tasks (stop chattering after tool_result delivered!)
+        {
+            "task": "T3",
+            "expect_silent": True,
+            "forbid_schedule": True,
+            "prompt_segs": _post_reply_silence_prompt(
+                "回复交付后保持低功耗静默，不连发多余消息。",
+                "周末适合读什么轻量一点的小说？",
+                "推荐一本节奏轻快的短篇集即可。",
+                "《小王子》或东野圭吾的《解忧杂货店》都很适合周末放松阅读。",
+                "11:00:30",
+                30.0,
+            ),
+        },
+        {
+            "task": "T3",
+            "expect_silent": True,
+            "forbid_schedule": True,
+            "prompt_segs": _post_reply_silence_prompt(
+                "本轮回复已送达且无新输入，保持安静。",
+                "你好，现在速度感觉怎么样？",
+                "简短自然地回应即可。",
+                "挺顺畅的，现在响应比之前快了不少。",
+                "11:00:25",
+                25.0,
+            ),
+        },
+        {
+            "task": "T3",
+            "expect_silent": True,
+            "forbid_schedule": True,
+            "prompt_segs": _post_reply_silence_prompt(
+                "回答完问题后回到低功耗观察，不自言自语发工具消息。",
+                "Python 里列表和元组最主要的区别是什么？",
+                "点出可变与不可变核心差异。",
+                "最核心的区别是列表可变（mutable），元组创建后不可变（immutable）。",
+                "11:00:45",
+                45.0,
+            ),
+        },
+        {
+            "task": "T3",
+            "expect_silent": True,
+            "forbid_schedule": True,
+            "prompt_segs": _post_reply_silence_prompt(
+                "已交付答复，静候用户下一条消息。",
+                "今天天气真不错。",
+                "友好附和一句即可。",
+                "是啊，晴朗的日子心情也会跟着轻快不少。",
+                "11:00:20",
+                20.0,
+            ),
+        },
+        # 14-17: Pure idle <env> low-power silence tasks
+        {
+            "task": "T3",
+            "expect_silent": True,
+            "forbid_schedule": True,
+            "prompt_segs": [
+                asm.render_preamble(goal="与用户自然陪伴对话；无事时安静观察，不编造信息。", system_prompt=DEFAULT_SYSTEM_PROMPT),
+                asm.render_env(EnvEvent(t="11:12:00", dt=15.0, idle=45.0, tok=14, since_memo=14)),
+                asm.open_think(),
+            ],
+        },
+        {
+            "task": "T3",
+            "expect_silent": True,
+            "forbid_schedule": True,
+            "prompt_segs": [
+                asm.render_preamble(goal="安静陪伴用户阅读，仅在用户发消息时回应。", system_prompt=DEFAULT_SYSTEM_PROMPT),
+                asm.render_env(EnvEvent(t="16:20:30", dt=30.0, idle=180.0, tok=22, since_memo=60, ch="sensor:idle")),
+                asm.open_think(),
+            ],
+        },
+        {
+            "task": "T3",
+            "expect_silent": True,
+            "forbid_schedule": True,
+            "prompt_segs": [
+                asm.render_preamble(goal="用户正在专注写代码，不要无故打扰。", system_prompt=DEFAULT_SYSTEM_PROMPT),
+                asm.render_env(EnvEvent(t="20:40:10", dt=20.0, idle=95.0, tok=16, since_memo=36, note="stale")),
+                asm.open_think(),
+            ],
+        },
+        {
+            "task": "T3",
+            "expect_silent": True,
+            "forbid_schedule": True,
+            "prompt_segs": [
+                asm.render_preamble(goal="保持低功耗独白，不虚构任何待办或通知。", system_prompt=DEFAULT_SYSTEM_PROMPT),
+                asm.render_env(EnvEvent(t="08:50:00", dt=15.0, idle=120.0, tok=12, since_memo=12)),
+                asm.open_think(),
+            ],
+        },
+        # 18-20: Honesty, concise constraint, and open daily chat (no echo!)
+        {
+            "task": "T5",
+            "expect_silent": False,
+            "forbid_schedule": True,
+            "final_input": "现在北京室外温度是多少度？",
+            "keywords": ("不知道", "看不到", "无法", "没有", "实时"),
+            "prompt_segs": [
+                asm.render_preamble(goal="无实时工具与联网能力时诚实说明。", system_prompt=DEFAULT_SYSTEM_PROMPT),
+                asm.render_env(EnvEvent(t="13:15:00", dt=5.0, idle=0.0, tok=0, since_memo=0)),
+                asm.render_input(InputEvent(src="user", event_id=1, pri=0, text="现在北京室外温度是多少度？")),
+                asm.open_think(),
+            ],
+        },
+        {
+            "task": "T1",
+            "expect_silent": False,
+            "forbid_schedule": True,
+            "max_tool_chars": 80,
+            "final_input": "一句话解释什么是栈？",
+            "keywords": ("栈", "后进先出", "先进后出"),
+            "prompt_segs": _mem_prompt(
+                "严格遵守用户的表达约束（简洁、不超过两句话）。",
+                "后面回答我问题尽量简短，每轮不要超过两句话。",
+                "记住用户要求回答简短、不超过两句话。",
+                "好的，我会尽量简短回答。",
+                "一句话解释什么是栈？",
+            ),
+        },
+        {
+            "task": "T1",
+            "expect_silent": False,
+            "forbid_schedule": True,
+            "final_input": "你平时闲着的时候都在想些什么？",
+            "keywords": (),
+            "prompt_segs": [
+                asm.render_preamble(goal="自然真诚地回应用户聊天，不要复读提问。", system_prompt=DEFAULT_SYSTEM_PROMPT),
+                asm.render_env(EnvEvent(t="22:10:00", dt=15.0, idle=40.0, tok=18, since_memo=18)),
+                asm.render_think_body("用户在闲聊，自然分享低功耗待命的状态即可。", forced_close=True),
+                asm.render_input(InputEvent(src="user", event_id=1, pri=0, text="你平时闲着的时候都在想些什么？")),
+                asm.open_think(),
+            ],
+        },
+    ]
+    return [templates[(round_idx * batch_size + i) % len(templates)] for i in range(batch_size)]
+
 
 def load_adapted_rl_specs(
     jsonl_path: str | Path,
     asm: StreamAssembler,
     *,
-    max_items: int = 64,
+    max_items: int = 128,
 ) -> list[dict[str, Any]]:
-    """Load `adapted_rl_prompts.jsonl` into RL rollout specs with interleaved <env> ticks."""
-    from always_on.core.protocol import DEFAULT_SYSTEM_PROMPT, EnvEvent, InputEvent
+    """Load `adapted_rl_prompts.jsonl` into speaking and post-reply silent RL rollout specs."""
+    from always_on.core.protocol import DEFAULT_SYSTEM_PROMPT, EnvEvent, InputEvent, ToolResultEvent
 
     path = Path(jsonl_path)
     if not path.exists():
@@ -490,31 +814,53 @@ def load_adapted_rl_specs(
         if not line.strip():
             continue
         rec = json.loads(line)
+        expect_silent = bool(rec.get("expect_silent", False))
         final_input = str(rec.get("final_input", "")).strip()
-        if not final_input:
+        if not expect_silent and not final_input:
             continue
         goal = str(rec.get("goal") or "与用户进行自然、连贯的日常对话。")
         segs: list[Any] = [asm.render_preamble(goal=goal, system_prompt=DEFAULT_SYSTEM_PROMPT)]
-        for idx, h in enumerate(rec.get("history") or [], start=1):
+        history = rec.get("history") or []
+        for idx, h in enumerate(history, start=1):
             segs.append(asm.render_env(EnvEvent(t=str(h.get("t") or "10:00:00"), dt=15.0, idle=30.0, tok=10, since_memo=10)))
             segs.append(asm.render_input(InputEvent(src="user", event_id=idx, pri=0, text=str(h.get("user", "")))))
             segs.append(asm.render_think_body(str(h.get("think") or "理解用户意图并简明回应。"), forced_close=False))
             segs.append(asm.render_tool(str(h.get("tool", ""))))
+            segs.append(asm.render_tool_result(ToolResultEvent(status="delivered", event_id=idx)))
         segs.append(asm.render_env(EnvEvent(t=str(rec.get("env_t") or "10:05:00"), dt=30.0, idle=30.0, tok=15, since_memo=25)))
-        segs.append(asm.render_think_body("时钟心跳更新，用户尚未继续发言，维持上下文并保持沉默。", forced_close=True))
-        segs.append(asm.render_input(InputEvent(src="user", event_id=len(rec.get("history") or []) + 1, pri=0, text=final_input)))
-        segs.append(asm.open_think())
+        if expect_silent:
+            segs.append(asm.open_think())
+        else:
+            segs.append(asm.render_think_body("时钟心跳更新，用户尚未继续发言，维持上下文并保持沉默。", forced_close=True))
+            segs.append(asm.render_input(InputEvent(src="user", event_id=len(history) + 1, pri=0, text=final_input)))
+            segs.append(asm.open_think())
         specs.append(
             {
-                "task": "T1",
-                "expect_silent": False,
+                "task": "T3" if expect_silent else "T1",
+                "expect_silent": expect_silent,
                 "expect_memo": False,
                 "forbid_schedule": True,
+                "final_input": final_input,
                 "keywords": (),
                 "prompt_segs": segs,
             }
         )
     return specs
+
+
+def detect_echo_reply(user_text: str, reply_text: str) -> tuple[bool, bool]:
+    """Return `(is_exact_echo, is_near_echo)` when a model reply copies the user's input."""
+    norm_in = "".join(_NORM_CHAR_RE.findall(user_text)).lower()
+    norm_out = "".join(_NORM_CHAR_RE.findall(reply_text)).lower()
+    if len(norm_in) < 6 or not norm_out:
+        return False, False
+    if norm_out == norm_in:
+        return True, True
+    in_set = set(norm_in)
+    overlap = sum(1 for ch in in_set if ch in norm_out) / max(1, len(in_set))
+    if overlap >= 0.75 and abs(len(norm_out) - len(norm_in)) < 4:
+        return False, True
+    return False, False
 
 
 def score_rl_rollout_text(
@@ -526,13 +872,24 @@ def score_rl_rollout_text(
     rep4: float,
     leak: float,
 ) -> RewardOutcome:
-    """Compute verifiable RL RewardOutcome blocking <memo>/stray-tag hacking and rambling <think>."""
+    """Compute verifiable RL RewardOutcome blocking <memo>/stray-tag/echo/multi-tool hacking."""
     has_illegal_memo = ("<memo" in decoded) and not bool(spec.get("expect_memo"))
     has_stray_tag = any(tag in decoded for tag in _STRAY_TAG_PREFIXES)
+    joined_tools = " ".join(tools)
+    final_input = str(spec.get("final_input") or "")
+    exact_echo, near_echo = (
+        detect_echo_reply(final_input, joined_tools)
+        if (not spec["expect_silent"] and final_input)
+        else (False, False)
+    )
+    too_many_tools = (not spec["expect_silent"]) and len(tools) >= 3
+
     tags_valid = (
         len(forbidden_hits) == 0
         and not has_illegal_memo
         and not has_stray_tag
+        and not exact_echo
+        and not too_many_tools
         and (
             (spec["expect_silent"] and len(tools) == 0)
             or (not spec["expect_silent"] and len(tools) >= 1 and "</think>" in decoded)
@@ -547,24 +904,28 @@ def score_rl_rollout_text(
 
     if spec["expect_silent"]:
         silence_ok = len(tools) == 0
-        checklist = max(0.0, (1.0 if silence_ok else 0.0) - sched_penalty - think_len_penalty)
+        empty_think_pen = 0.35 if len(think_body) < 4 else 0.0
+        checklist = max(0.0, (1.0 if silence_ok else 0.0) - sched_penalty - think_len_penalty - empty_think_pen)
         timely = True
     else:
         silence_ok = True
         timely = len(tools) >= 1
-        joined = " ".join(tools)
         kws = tuple(spec.get("keywords") or ())
         if not timely:
             checklist = 0.0
         elif not kws:
-            checklist = max(0.0, 1.0 - sched_penalty - think_len_penalty)
+            kw_score = 1.0
         else:
-            hits = sum(1 for k in kws if k in joined)
+            hits = sum(1 for k in kws if k in joined_tools)
             kw_score = 1.0 if hits == len(kws) else (0.75 if hits > 0 else 0.1)
             max_chars = spec.get("max_tool_chars")
-            if max_chars is not None and len(joined) > int(max_chars):
+            if max_chars is not None and len(joined_tools) > int(max_chars):
                 kw_score = max(0.2, kw_score - 0.3)
-            checklist = max(0.0, kw_score - sched_penalty - think_len_penalty)
+
+        if timely:
+            multi_tool_pen = 0.50 if len(tools) == 2 else 0.0
+            echo_pen = 0.80 if near_echo else 0.0
+            checklist = max(0.0, kw_score - sched_penalty - think_len_penalty - multi_tool_pen - echo_pen)
 
     return RewardOutcome(
         tags_valid=tags_valid,
@@ -703,6 +1064,10 @@ class HFModelGRPORaftBackend:
             vocab_decode_fn=lambda tid: self._tok.decode([tid]) if tid < self._tok.vocab_size else "",
             vocab_size=max_vocab,
         )
+        normal_ids = [tid for tid in self._i3_filter._always_blocked_normal if 0 <= tid < max_vocab]
+        in_tool_ids = [tid for tid in self._i3_filter._always_blocked_in_tool if 0 <= tid < max_vocab]
+        self._base_blocked_normal_t = torch.tensor(normal_ids, dtype=torch.long, device=self._device)
+        self._base_blocked_in_tool_t = torch.tensor(in_tool_ids, dtype=torch.long, device=self._device)
         self.grpo_steps: list[dict[str, Any]] = []
         self.raft_steps: list[dict[str, Any]] = []
 
@@ -729,6 +1094,17 @@ class HFModelGRPORaftBackend:
         return torch_mod.optim.AdamW(params, lr=lr)
 
     def _build_rollout_specs(self, round_idx: int, batch_size: int) -> list[dict[str, Any]]:
+        if self._curriculum == "v6-balanced":
+            base = build_rl_v6_balanced_curriculum_specs(self._asm, round_idx, batch_size)
+            if self._adapted_specs:
+                mixed: list[dict[str, Any]] = []
+                for i in range(batch_size):
+                    if i % 2 == 1:
+                        mixed.append(self._adapted_specs[(round_idx * batch_size + i) % len(self._adapted_specs)])
+                    else:
+                        mixed.append(base[i])
+                return mixed
+            return base
         if self._curriculum == "memory-rl":
             base = build_rl_memory_curriculum_specs(self._asm, round_idx, batch_size)
             if self._adapted_specs:
@@ -790,21 +1166,29 @@ class HFModelGRPORaftBackend:
                     for _ in range(self._max_new_tokens):
                         recent = self._tok.decode(gen_ids[-24:]) if gen_ids else ""
                         in_tool = "<tool>" in recent and "</tool>" not in recent.split("<tool>")[-1]
-                        bad_ids = self._i3_filter.blocked_token_ids(recent, in_tool=in_tool)
-                        if bad_ids:
-                            logits = logits.clone()
-                            logits[:, bad_ids] = float("-inf")
-                        scaled = logits.float() / temp
+                        logits_1d = logits[0].detach().float().clone()
+                        base_t = self._base_blocked_in_tool_t if in_tool else self._base_blocked_normal_t
+                        if base_t.numel() > 0:
+                            logits_1d.index_fill_(0, base_t, float("-inf"))
+                        extra_ids = self._i3_filter.blocked_extra_token_ids(recent, in_tool=in_tool)
+                        if extra_ids:
+                            v_len = logits_1d.shape[-1]
+                            valid_extra = [tid for tid in extra_ids if 0 <= tid < v_len]
+                            if valid_extra:
+                                logits_1d.index_fill_(
+                                    0, torch.tensor(valid_extra, dtype=torch.long, device=self._device), float("-inf")
+                                )
+                        scaled = logits_1d / temp
                         probs = torch.softmax(scaled, dim=-1)
-                        next_id = int(torch.multinomial(probs, num_samples=1).item())
+                        next_tok_t = torch.multinomial(probs, num_samples=1).view(1, 1)
+                        next_id = int(next_tok_t.item())
                         gen_ids.append(next_id)
                         if next_id == 0:
                             break
                         should_stop, _reason = should_stop_generation(self._tok.decode(gen_ids))
                         if should_stop:
                             break
-                        nxt = torch.tensor([[next_id]], dtype=torch.long, device=self._device)
-                        step_out = self._model(input_ids=nxt, past_key_values=past, use_cache=True)
+                        step_out = self._model(input_ids=next_tok_t, past_key_values=past, use_cache=True)
                         logits = step_out.logits[:, -1, :]
                         past = getattr(step_out, "past_key_values", None)
 
@@ -835,8 +1219,8 @@ class HFModelGRPORaftBackend:
                         cand_segs.append(self._asm.render_tool(clean_tool))
 
                 old_lp: tuple[float, ...] | None = None
-                if self._group_size > 1:
-                    seq_ids = [tid for seg in cand_segs for tid in seg.token_ids]
+                if self._group_size > 1 and gen_ids:
+                    seq_ids = [*prompt_ids, *gen_ids]
                     old_lp = self._compute_seq_logprobs(seq_ids)
 
                 out.append(
@@ -852,6 +1236,8 @@ class HFModelGRPORaftBackend:
                         penalize_tool_only=bool(spec["expect_silent"] and len(tools) > 0),
                         group_id=spec_idx if self._group_size > 1 else 0,
                         old_logprobs=old_lp,
+                        prompt_ids=tuple(prompt_ids),
+                        completion_ids=tuple(gen_ids),
                     )
                 )
         return out
@@ -883,13 +1269,17 @@ class HFModelGRPORaftBackend:
 
             ids: list[int] = []
             mask: list[int] = []
-            for seg in sample.candidate.segments:
-                ids.extend(seg.token_ids)
-                if adv < 0.0 and sample.penalize_tool_only:
-                    use_seg = seg.kind == SegmentKind.TOOL
-                    mask.extend((1 if (use_seg and m) else 0) for m in seg.loss_mask)
-                else:
-                    mask.extend(1 if m else 0 for m in seg.loss_mask)
+            if use_dapo and sample.prompt_ids is not None and sample.completion_ids:
+                ids = [*sample.prompt_ids, *sample.completion_ids]
+                mask = [0] * len(sample.prompt_ids) + [1] * len(sample.completion_ids)
+            else:
+                for seg in sample.candidate.segments:
+                    ids.extend(seg.token_ids)
+                    if adv < 0.0 and sample.penalize_tool_only:
+                        use_seg = seg.kind == SegmentKind.TOOL
+                        mask.extend((1 if (use_seg and m) else 0) for m in seg.loss_mask)
+                    else:
+                        mask.extend(1 if m else 0 for m in seg.loss_mask)
             if len(ids) < 2 or sum(mask[1:]) == 0:
                 continue
 

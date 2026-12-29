@@ -39,7 +39,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--train-mode", choices=["lora", "state-gates", "full"], default="lora")
     parser.add_argument("--group-size", type=int, default=1)
     parser.add_argument("--kl-coef", type=float, default=0.04)
-    parser.add_argument("--curriculum", choices=["default", "memory-rl"], default="default")
+    parser.add_argument("--curriculum", choices=["default", "memory-rl", "v6-balanced"], default="default")
+    parser.add_argument("--max-new-tokens", type=int, default=160)
     parser.add_argument("--rl-prompts-jsonl", default=None)
     parser.add_argument("--no-raft", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
@@ -65,6 +66,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 init_adapter_dir=args.init_adapter,
                 output_dir=out_dir,
                 lr=args.lr,
+                max_new_tokens=args.max_new_tokens,
                 train_mode=args.train_mode,
                 group_size=args.group_size,
                 kl_coef=args.kl_coef,

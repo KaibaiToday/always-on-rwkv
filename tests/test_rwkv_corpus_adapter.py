@@ -19,8 +19,11 @@ from always_on.runtime.parser import StreamParser
 from always_on.runtime.worker import MockWorker
 from always_on.train.rwkv_corpus_adapter import (
     adapt_dialogue_to_always_on_segments,
+    adapt_dialogue_to_post_reply_silent_rl_record,
     adapt_dialogue_to_rl_prompt_record,
+    generate_state_memory_and_time_trajectories,
     parse_dialogue_record,
+    stitch_single_turn_dialogues,
 )
 from always_on.train.synth import audit_silent_think_masks, validate_trajectory
 from scripts.adapt_rwkv_corpus import main as adapt_main
@@ -70,6 +73,32 @@ def test_parse_dialogue_record_all_formats_and_adapt_zero_leaks() -> None:
     # 4. Alpaca instruction/output
     assert len(parse_dialogue_record({"instruction": "翻译", "input": "hello", "output": "你好"})) == 1
 
+    # 5. BelleGroup/multiturn_chat_0.8M Human:/Assistant: format
+    belle_multi = {
+        "instruction": "Human: 今天适合学什么？\nAssistant: 可以看看线性注意力。\nHuman: 它为什么适合长上下文？",
+        "output": "因为推理时状态大小固定为 O(1)。",
+    }
+    belle_turns = parse_dialogue_record(belle_multi)
+    assert len(belle_turns) == 2
+    assert belle_turns[1].assistant_text == "因为推理时状态大小固定为 O(1)。"
+
+    # 6. Stitch single-turn dialogues + post-reply silent RL record + memory/time generator
+    singles = [parse_dialogue_record({"instruction": f"问题{i}", "output": f"回答{i}"}) for i in range(6)]
+    stitched = stitch_single_turn_dialogues(singles, group_size=3, seed=42)
+    assert len(stitched) == 2
+    assert all(len(g) == 3 for g in stitched)
+
+    sil_rl = adapt_dialogue_to_post_reply_silent_rl_record(belle_turns, seed=5)
+    assert sil_rl is not None
+    assert sil_rl["expect_silent"] is True
+
+    gen_sft, gen_rl = generate_state_memory_and_time_trajectories(asm, count=12, seed=99)
+    assert len(gen_sft) == 12
+    assert len(gen_rl) >= 2
+    for _, _, g_segs in gen_sft:
+        assert validate_trajectory(g_segs) == []
+        assert audit_silent_think_masks(g_segs) == []
+
 
 def test_adapt_rwkv_corpus_cli_jsonl_and_dry_run(tmp_path: Path) -> None:
     in_jsonl = tmp_path / "rwkv_raw.jsonl"
@@ -100,6 +129,27 @@ def test_adapt_rwkv_corpus_cli_jsonl_and_dry_run(tmp_path: Path) -> None:
 
     dry_dir = tmp_path / "dry"
     assert adapt_main(["--output-dir", str(dry_dir), "--vocab-path", str(VOCAB), "--dry-run"]) == 0
+
+    v6_dir = tmp_path / "v6_adapted"
+    rc_v6 = adapt_main(
+        [
+            "--input-jsonl",
+            str(in_jsonl),
+            "--output-dir",
+            str(v6_dir),
+            "--vocab-path",
+            str(VOCAB),
+            "--stitch-single-turns",
+            "2",
+            "--add-memory-time-samples",
+            "6",
+            "--include-silent-rl",
+        ]
+    )
+    assert rc_v6 == 0
+    m_v6 = json.loads((v6_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert m_v6["adapted_count"] == 7
+    assert m_v6["silent_think_mask_leaks"] == 0
 
 
 def test_executive_and_live_runtime_disable_abort_injection_by_default(tmp_path: Path) -> None:

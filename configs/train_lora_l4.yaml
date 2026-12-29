@@ -6,8 +6,8 @@ model:
 
 lora:
   enabled: true
-  r: 24
-  alpha: 48
+  r: 32
+  alpha: 64
   dropout: 0.05
   target_modules: ["receptance", "key", "value", "output"]
 
