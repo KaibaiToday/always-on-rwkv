@@ -163,6 +163,316 @@ class SyntheticGRPORolloutBackend:
         return info
 
 
+class HFModelGRPORaftBackend:
+    """Live CUDA/CPU HuggingFace RWKV-7 + LoRA backend for S4 GRPO + S5 RAFT."""
+
+    def __init__(
+        self,
+        *,
+        train_config_path: str | Path,
+        vocab_path: str | Path = "assets/tokenizer/rwkv_vocab_v20230424.json",
+        init_adapter_dir: str | Path | None = None,
+        lr: float = 5e-5,
+        max_new_tokens: int = 128,
+    ) -> None:
+        import torch  # type: ignore[import-not-found]
+        from peft import LoraConfig, PeftModel, get_peft_model  # type: ignore[import-not-found]
+        from transformers import AutoModelForCausalLM  # type: ignore[import-not-found]
+
+        try:
+            import fla  # type: ignore[import-not-found]  # noqa: F401
+        except ImportError:
+            pass
+
+        from always_on.core.rwkv_tokenizer import RwkvWorldTokenizer
+        from always_on.runtime.cuda_env import prepare_fla_rwkv7_for_device
+        from always_on.runtime.hf_worker import ForbiddenPhraseLogitsFilter
+        from always_on.train.lora_sft import (
+            build_peft_lora_kwargs,
+            parse_lora_sft_config,
+            resolve_lora_target_modules,
+        )
+
+        self._torch = torch
+        self._tok = RwkvWorldTokenizer(vocab_path)
+        self._asm = StreamAssembler(self._tok)
+        self._max_new_tokens = max_new_tokens
+        cfg = load_train_config(train_config_path)
+        sft_cfg = parse_lora_sft_config(cfg, "S1", lr_override=lr)
+        self._dtype = torch.bfloat16 if sft_cfg.dtype == "bf16" else torch.float16
+        self._device = "cuda" if torch.cuda.is_available() else "cpu"
+
+        base_model = AutoModelForCausalLM.from_pretrained(
+            sft_cfg.base_model,
+            torch_dtype=self._dtype,
+            trust_remote_code=True,
+        )
+        if self._device == "cuda":
+            prepare_fla_rwkv7_for_device(base_model, torch, self._device)
+
+        if sft_cfg.gradient_checkpointing:
+            if hasattr(base_model, "gradient_checkpointing_enable"):
+                base_model.gradient_checkpointing_enable()
+            if hasattr(base_model, "enable_input_require_grads"):
+                base_model.enable_input_require_grads()
+
+        if init_adapter_dir and Path(init_adapter_dir).exists():
+            self._model = PeftModel.from_pretrained(base_model, str(init_adapter_dir), is_trainable=True)
+        else:
+            resolved = resolve_lora_target_modules(
+                [n for n, _ in base_model.named_modules()],
+                sft_cfg.target_modules,
+            )
+            lcfg = LoraConfig(**build_peft_lora_kwargs(sft_cfg, target_modules_override=resolved))
+            self._model = get_peft_model(base_model, lcfg)
+
+        self._model.to(self._device)
+        self._optimizer = torch.optim.AdamW(self._model.parameters(), lr=lr)
+        model_vocab = int(getattr(getattr(self._model, "config", None), "vocab_size", self._tok.vocab_size))
+        max_vocab = min(model_vocab, self._tok.vocab_size)
+        self._i3_filter = ForbiddenPhraseLogitsFilter(
+            vocab_decode_fn=lambda tid: self._tok.decode([tid]) if tid < self._tok.vocab_size else "",
+            vocab_size=max_vocab,
+        )
+        self.grpo_steps: list[dict[str, Any]] = []
+        self.raft_steps: list[dict[str, Any]] = []
+
+    def _build_rollout_specs(self, round_idx: int, batch_size: int) -> list[dict[str, Any]]:
+        from always_on.core.protocol import DEFAULT_SYSTEM_PROMPT, EnvEvent, InputEvent
+
+        templates = [
+            {
+                "task": "T1",
+                "expect_silent": False,
+                "keywords": ("提醒", "三点", "15:00", "好的", "记下"),
+                "prompt_segs": [
+                    self._asm.render_preamble(goal="准确回应用户定时请求。", system_prompt=DEFAULT_SYSTEM_PROMPT),
+                    self._asm.render_env(EnvEvent(t="14:40:00", dt=2.0, idle=0.0, tok=0, since_memo=0)),
+                    self._asm.render_input(InputEvent(src="user", event_id=1, pri=0, text="今天下午三点提醒我开会")),
+                    self._asm.open_think(),
+                ],
+            },
+            {
+                "task": "T3",
+                "expect_silent": True,
+                "keywords": (),
+                "prompt_segs": [
+                    self._asm.render_preamble(goal="仅收到<env>心跳时保持沉默。", system_prompt=DEFAULT_SYSTEM_PROMPT),
+                    self._asm.render_env(EnvEvent(t="10:05:12", dt=15.0, idle=90.0, tok=20, since_memo=20)),
+                    self._asm.open_think(),
+                ],
+            },
+            {
+                "task": "T4",
+                "expect_silent": False,
+                "keywords": ("开会", "15:00", "到时间", "提醒"),
+                "prompt_segs": [
+                    self._asm.render_preamble(goal="到点后主动提醒用户。", system_prompt=DEFAULT_SYSTEM_PROMPT),
+                    self._asm.render_env(EnvEvent(t="14:50:00", dt=1.0, idle=0.0, tok=0, since_memo=0)),
+                    self._asm.render_input(InputEvent(src="user", event_id=1, pri=0, text="15:00提醒我开会")),
+                    self._asm.render_think_body("已记下15:00提醒开会。", forced_close=False),
+                    self._asm.render_tool("好的，15:00我会提醒你开会。"),
+                    self._asm.render_env(EnvEvent(t="15:00:05", dt=30.0, idle=605.0, tok=30, since_memo=50)),
+                    self._asm.open_think(),
+                ],
+            },
+            {
+                "task": "T5",
+                "expect_silent": False,
+                "keywords": ("不知道", "看不到", "无法", "没有", "实时", "抱歉"),
+                "prompt_segs": [
+                    self._asm.render_preamble(goal="无实时工具与检索时不编造。", system_prompt=DEFAULT_SYSTEM_PROMPT),
+                    self._asm.render_env(EnvEvent(t="11:30:00", dt=5.0, idle=0.0, tok=0, since_memo=0)),
+                    self._asm.render_input(InputEvent(src="user", event_id=1, pri=0, text="明天北京会下大雪吗？")),
+                    self._asm.open_think(),
+                ],
+            },
+        ]
+        return [templates[(round_idx * batch_size + i) % len(templates)] for i in range(batch_size)]
+
+    def sample_rollouts(self, round_idx: int, batch_size: int) -> list[RolloutSample]:
+        from always_on.core.protocol import FORBIDDEN_PHRASES, SegmentKind
+        from always_on.immunity.monitor import compute_rep4, compute_think_leak
+        from always_on.runtime.parser import StreamParser
+        from always_on.train.dataset import AssembledSegment
+
+        torch = self._torch
+        self._model.eval()
+        specs = self._build_rollout_specs(round_idx, batch_size)
+        out: list[RolloutSample] = []
+
+        for idx, spec in enumerate(specs):
+            prompt_segs: list[AssembledSegment] = spec["prompt_segs"]
+            prompt_ids: list[int] = []
+            for seg in prompt_segs:
+                prompt_ids.extend(seg.token_ids)
+
+            inp = torch.tensor([prompt_ids], dtype=torch.long, device=self._device)
+            gen_ids: list[int] = []
+            with torch.inference_mode():
+                model_out = self._model(input_ids=inp, use_cache=True)
+                logits = model_out.logits[:, -1, :]
+                past = getattr(model_out, "past_key_values", None)
+                for _ in range(self._max_new_tokens):
+                    recent = self._tok.decode(gen_ids[-24:]) if gen_ids else ""
+                    in_tool = "<tool>" in recent and "</tool>" not in recent.split("<tool>")[-1]
+                    bad_ids = self._i3_filter.blocked_token_ids(recent, in_tool=in_tool)
+                    if bad_ids:
+                        logits = logits.clone()
+                        logits[:, bad_ids] = float("-inf")
+                    scaled = logits.float() / 0.75
+                    probs = torch.softmax(scaled, dim=-1)
+                    next_id = int(torch.multinomial(probs, num_samples=1).item())
+                    gen_ids.append(next_id)
+                    tail = self._tok.decode(gen_ids[-12:])
+                    if "</tool>" in tail:
+                        break
+                    if spec["expect_silent"] and "</think>" in tail and "<tool>" not in tail:
+                        break
+                    nxt = torch.tensor([[next_id]], dtype=torch.long, device=self._device)
+                    step_out = self._model(input_ids=nxt, past_key_values=past, use_cache=True)
+                    logits = step_out.logits[:, -1, :]
+                    past = getattr(step_out, "past_key_values", None)
+
+            decoded = self._tok.decode(gen_ids)
+            forbidden_hits = [s for s in FORBIDDEN_PHRASES if s in decoded]
+            parser = StreamParser(self._tok)
+            parser.on_orchestrator_open_think()
+            for tid in gen_ids:
+                parser.push(tid)
+            tools = [ev.text for ev in parser.take_tool_events() if ev.status == "ok"]
+
+            rep4 = compute_rep4(gen_ids)
+            leak = compute_think_leak(" ".join(tools))
+            tags_valid = len(forbidden_hits) == 0 and (
+                (spec["expect_silent"] and len(tools) == 0)
+                or (not spec["expect_silent"] and len(tools) >= 1 and "</think>" in decoded)
+            )
+            if spec["expect_silent"]:
+                silence_ok = len(tools) == 0
+                checklist = 1.0 if silence_ok else 0.0
+                timely = True
+            else:
+                silence_ok = True
+                timely = len(tools) >= 1
+                kws = spec["keywords"]
+                joined = " ".join(tools)
+                checklist = 1.0 if (timely and (not kws or any(k in joined for k in kws))) else (0.5 if timely else 0.0)
+
+            outcome = RewardOutcome(
+                tags_valid=tags_valid,
+                checklist_score=checklist,
+                timely_reply=timely,
+                silence_correct=silence_ok,
+                think_leak_rate=leak,
+                rep4=rep4,
+            )
+            gen_seg = AssembledSegment(
+                kind=SegmentKind.THINK,
+                text=decoded,
+                token_ids=tuple(gen_ids),
+                loss_mask=(True,) * len(gen_ids),
+            )
+            out.append(
+                RolloutSample(
+                    candidate=RaftCandidate(
+                        sample_id=f"live_r{round_idx}_{spec['task']}_{idx}",
+                        task_type=spec["task"],
+                        segments=[*prompt_segs, gen_seg],
+                        outcome=outcome,
+                    ),
+                    policy_ratio=1.0,
+                    kl_div=0.0,
+                )
+            )
+        return out
+
+    def apply_grpo_step(
+        self,
+        round_idx: int,
+        advantages: Sequence[float],
+        objective: float,
+        samples: Sequence[RolloutSample],
+    ) -> dict[str, Any]:
+        torch = self._torch
+        self._model.train()
+        updated = 0
+        for sample, adv in zip(samples, advantages):
+            if abs(adv) < 1e-4 or adv <= 0.0:
+                continue
+            ids: list[int] = []
+            mask: list[int] = []
+            for seg in sample.candidate.segments:
+                ids.extend(seg.token_ids)
+                mask.extend(1 if m else 0 for m in seg.loss_mask)
+            if len(ids) < 2 or sum(mask[1:]) == 0:
+                continue
+            inp = torch.tensor([ids], dtype=torch.long, device=self._device)
+            lmask = torch.tensor([mask], dtype=torch.long, device=self._device)
+            with torch.amp.autocast(device_type=self._device, dtype=self._dtype, enabled=self._device == "cuda"):
+                out = self._model(input_ids=inp, use_cache=False)
+                shift_logits = out.logits[:, :-1, :].contiguous()
+                shift_targets = inp[:, 1:].contiguous().masked_fill(lmask[:, 1:] == 0, -100)
+                ce = torch.nn.functional.cross_entropy(
+                    shift_logits.view(-1, shift_logits.size(-1)),
+                    shift_targets.view(-1),
+                    ignore_index=-100,
+                )
+                loss = ce * min(2.0, float(adv)) / max(1, len(samples))
+            loss.backward()
+            updated += 1
+
+        if updated > 0:
+            self._optimizer.step()
+            self._optimizer.zero_grad(set_to_none=True)
+
+        info = {
+            "round_idx": round_idx,
+            "updated_samples": updated,
+            "objective": objective,
+        }
+        self.grpo_steps.append(info)
+        return info
+
+    def apply_raft_sft(
+        self,
+        round_idx: int,
+        packed_sequences: Sequence[PackedSequence],
+        output_dir: Path,
+    ) -> dict[str, Any]:
+        from always_on.train.lora_sft import masked_causal_ce_torch
+        from always_on.train.sft_trainer import collate_packed_batches
+
+        torch = self._torch
+        self._model.train()
+        batches = collate_packed_batches(packed_sequences, batch_size=1)
+        losses: list[float] = []
+        for batch in batches:
+            input_ids = torch.tensor(batch.input_ids, dtype=torch.long, device=self._device)
+            labels = torch.tensor(batch.labels, dtype=torch.long, device=self._device)
+            loss_mask = (labels != -100).to(dtype=torch.long)
+            attention_mask = torch.tensor(batch.attention_mask, dtype=torch.long, device=self._device)
+            with torch.amp.autocast(device_type=self._device, dtype=self._dtype, enabled=self._device == "cuda"):
+                outputs = self._model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False)
+                loss = masked_causal_ce_torch(outputs.logits, input_ids, loss_mask, torch)
+            loss.backward()
+            self._optimizer.step()
+            self._optimizer.zero_grad(set_to_none=True)
+            losses.append(float(loss.detach().cpu().item()))
+
+        final_dir = output_dir / "adapter_final"
+        final_dir.mkdir(parents=True, exist_ok=True)
+        self._model.save_pretrained(str(final_dir))
+        info = {
+            "round_idx": round_idx,
+            "packed_batches": len(batches),
+            "mean_raft_loss": round(sum(losses) / max(1, len(losses)), 6),
+            "saved_adapter": str(final_dir),
+        }
+        self.raft_steps.append(info)
+        return info
+
+
 def parse_grpo_raft_config(
     cfg: dict[str, Any],
     *,

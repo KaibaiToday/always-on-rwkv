@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import random
 import re
 from typing import Any
@@ -18,6 +19,33 @@ from always_on.core.protocol import (
 from always_on.train.synth import TaskType, sample_log_uniform_dt, validate_trajectory
 
 DISALLOWED_MODEL_PREFIXES: tuple[str, ...] = ("hiyo-gpt/",)
+
+_QUOTA_KEYWORDS: tuple[str, ...] = (
+    "quota",
+    "insufficient",
+    "balance",
+    "credit",
+    "rate limit",
+    "exceeded",
+    "exhausted",
+    "limit reached",
+    "额度",
+    "余额",
+    "耗尽",
+    "用完",
+)
+
+
+class QuotaExhaustedError(RuntimeError):
+    """Raised when the Magpie LLM API reports quota/balance/rate-limit exhaustion."""
+
+
+def is_quota_error(status_code: int | None, message: str) -> bool:
+    """Return True if an HTTP status or error payload indicates exhausted quota."""
+    if status_code in (402, 429):
+        return True
+    lower = message.lower()
+    return any(kw in lower for kw in _QUOTA_KEYWORDS)
 
 
 def validate_model_id(model: str) -> str:
@@ -230,6 +258,8 @@ def call_openai_compat(
     model: str,
     prompt: str,
     *,
+    api_key: str | None = None,
+    verify_ssl: bool = True,
     timeout: float = 90.0,
 ) -> str:
     """Call an OpenAI-compatible `/chat/completions` endpoint with `hiyo-gpt/` blocked."""
@@ -245,9 +275,22 @@ def call_openai_compat(
     }
     if validated_model.startswith("ali/"):
         payload["reasoning_effort"] = "none"
-    resp = httpx.post(url, json=payload, timeout=timeout)
+
+    resolved_key = api_key if api_key is not None else os.environ.get("MAGPIE_API_KEY")
+    headers: dict[str, str] = {}
+    if resolved_key:
+        headers["Authorization"] = f"Bearer {resolved_key}"
+
+    resp = httpx.post(url, json=payload, headers=headers or None, verify=verify_ssl, timeout=timeout)
+    if resp.status_code >= 400 and is_quota_error(resp.status_code, resp.text):
+        raise QuotaExhaustedError(f"Quota/rate-limit error ({resp.status_code}): {resp.text[:300]}")
     resp.raise_for_status()
     data = resp.json()
+    if isinstance(data, dict) and data.get("error"):
+        err_str = str(data["error"])
+        if is_quota_error(resp.status_code, err_str):
+            raise QuotaExhaustedError(f"Quota error in payload: {err_str[:300]}")
+        raise RuntimeError(f"API error: {err_str[:300]}")
     msg = data["choices"][0]["message"]
     content = msg.get("content") or ""
     if not content.strip():

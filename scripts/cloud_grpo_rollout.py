@@ -8,7 +8,7 @@ import json
 from pathlib import Path
 from typing import Sequence
 
-from always_on.train.grpo_raft_engine import run_grpo_raft_loop
+from always_on.train.grpo_raft_engine import HFModelGRPORaftBackend, run_grpo_raft_loop
 from always_on.train.rewards import RewardOutcome, compute_verifiable_reward
 
 
@@ -29,8 +29,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--config", default="configs/train_lora_a100.yaml")
     parser.add_argument("--output-dir", default=None)
     parser.add_argument("--rounds", type=int, default=2)
+    parser.add_argument("--rollout-batch", type=int, default=None)
     parser.add_argument("--raft-top-fraction", type=float, default=0.5)
     parser.add_argument("--raft-min-reward", type=float, default=0.0)
+    parser.add_argument("--live-model", action="store_true")
+    parser.add_argument("--init-adapter", default=None)
+    parser.add_argument("--vocab-path", default="assets/tokenizer/rwkv_vocab_v20230424.json")
+    parser.add_argument("--lr", type=float, default=5e-5)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--json-out", default=None)
     args = parser.parse_args(list(argv) if argv is not None else None)
@@ -42,16 +47,27 @@ def main(argv: Sequence[str] | None = None) -> int:
     ]
     summary = run_reward_batch(sample_outcomes)
     summary["dry_run"] = args.dry_run
+    summary["live_model"] = args.live_model
 
     if args.output_dir is not None or not args.dry_run:
         out_dir = args.output_dir if args.output_dir is not None else "logs/cloud_grpo_raft"
+        backend = None
+        if args.live_model and not args.dry_run:
+            backend = HFModelGRPORaftBackend(
+                train_config_path=args.config,
+                vocab_path=args.vocab_path,
+                init_adapter_dir=args.init_adapter,
+                lr=args.lr,
+            )
         summary["grpo_raft"] = run_grpo_raft_loop(
             train_config_path=args.config,
             output_dir=out_dir,
             rounds=args.rounds,
+            rollout_batch_override=args.rollout_batch,
             raft_top_fraction=args.raft_top_fraction,
             raft_min_reward=args.raft_min_reward,
             dry_run=args.dry_run,
+            backend=backend,
         )
 
     print(json.dumps(summary, ensure_ascii=False, indent=2))

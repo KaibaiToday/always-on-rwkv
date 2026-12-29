@@ -1,0 +1,22 @@
+{
+  "base_url": "https://47.98.126.40/v1",
+  "model": "qoder-cn/qmodel_latest",
+  "stopped_early_reason": "quota_exhausted",
+  "counts": {
+    "temporal_causal": 54,
+    "env_input_boundary": 18,
+    "no_recall_honesty": 0
+  },
+  "temporal_only_count": 72,
+  "mixed_with_count": 216,
+  "mixed_s3_count": 288,
+  "rule_fallback_count": 0,
+  "rejected_validation": 0,
+  "dedup_dropped": 0,
+  "batch_errors": [
+    "Quota/rate-limit error (200): {\"choices\":[{\"finish_reason\":\"stop\",\"index\":0,\"message\":{\"content\":\"[\\n  {\\n    \\\"goal\\\": \\\"在京都赏樱行程话题上严守心跳与发言边界，只在用户真正提问时给出订票时机建议。\\\",\\n    \\\"env_only_think_1\\\": \\\"这条只是 env 系统时钟心跳，t 往前走、idle 计数加一，里面没有任何 input 文本，说明用户并没有开口。上一轮咨询已经收尾，我也没有到期的提醒任务，这时候主动说话纯属打扰，保持沉默继续待命。\\\",\\n    \\\"env_only_think_2\\\": \\\"又来一"
+  ],
+  "total_tokens_temporal": 64580,
+  "active_loss_tokens_temporal": 32630,
+  "total_tokens_mixed": 195890
+}
